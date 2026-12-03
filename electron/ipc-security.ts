@@ -37,3 +37,19 @@ export function isTrustedIpcSender(context: IpcTrustContext) {
   if (context.senderFrame !== context.mainFrame) return false;
   return isTrustedRendererUrl(context.frameUrl, context.expectedRendererUrl);
 }
+
+const popupChannelsByKind: Record<'downloads' | 'adblock' | 'vpn' | 'menu', ReadonlySet<string>> = {
+  downloads: new Set(['downloads:action', 'downloads:open-history']),
+  adblock: new Set(['settings:update', 'privacy:set-site-adblock-excluded', 'browser:reload']),
+  vpn: new Set(['vpn:get-state', 'vpn:import-profile', 'vpn:connect', 'vpn:disconnect', 'vpn:remove-profile', 'vpn:open-provider']),
+  menu: new Set(['toolbar-popup:action'])
+};
+
+/** Popup windows share the renderer bundle but receive only the IPC surface needed by their panel. */
+export function isPopupIpcChannelAllowed(kind: 'downloads' | 'adblock' | 'vpn' | 'menu' | null, channel: string) {
+  if (!kind) return false;
+  return channel === 'browser:get-state'
+    || channel === 'toolbar-popup:close'
+    || channel === 'toolbar-popup:resize'
+    || popupChannelsByKind[kind].has(channel);
+}
