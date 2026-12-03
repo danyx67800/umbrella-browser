@@ -1,22 +1,25 @@
 import { useEffect, useMemo, useState, type FormEvent, type MouseEvent } from 'react';
 import {
-  ArrowUpRight, BookmarkPlus, Code2, Mail, Pencil,
-  Play, Plus, Search, Send, Trash2, X
+  ArrowUpRight, BookmarkPlus, Pencil, Plus, Search, Trash2, X
 } from 'lucide-react';
-import type { Bookmark } from '../../electron/storage';
-import type { StartPageClockPosition } from '../../electron/storage';
+import type { StartPageShortcut } from '../../electron/storage';
+import type { StartPageClockPosition, StartPageSearchIcon } from '../../electron/storage';
+import type { LanguageCode } from '../../electron/languages';
+import { translate } from '../i18n';
 
 type Props = {
-  bookmarks: Bookmark[];
+  language: LanguageCode;
+  shortcuts: StartPageShortcut[];
   onSearch: (value: string) => void;
   onOpen: (url: string) => void;
-  onAddBookmark: (title: string, url: string) => Promise<boolean>;
-  onUpdateBookmark: (id: string, title: string, url: string) => Promise<boolean>;
-  onRemoveBookmark: (id: string) => Promise<void>;
+  onAddShortcut: (title: string, url: string) => Promise<{ ok: boolean; reason?: string }>;
+  onUpdateShortcut: (id: string, title: string, url: string) => Promise<{ ok: boolean; reason?: string }>;
+  onRemoveShortcut: (id: string) => Promise<boolean>;
   onSettings: () => void;
   wallpaperUrl: string | null;
   clockVisible: boolean;
   clockPosition: StartPageClockPosition;
+  searchIcon: StartPageSearchIcon;
   clockColor: string;
   shortcutsVisible: boolean;
   footerVisible: boolean;
@@ -24,25 +27,22 @@ type Props = {
   preview?: boolean;
 };
 
-const defaults = [
-  { title: 'GitHub', url: 'https://github.com/', icon: Code2, tone: 'github' },
-  { title: 'Telegram', url: 'https://web.telegram.org/', icon: Send, tone: 'telegram' },
-  { title: 'YouTube', url: 'https://youtube.com/', icon: Play, tone: 'youtube' },
-  { title: 'Gmail', url: 'https://mail.google.com/', icon: Mail, tone: 'gmail' }
-];
-
-function Clock({ color }: { color: string }) {
+function Clock({ color, language }: { color: string; language: LanguageCode }) {
   const [now, setNow] = useState(() => new Date());
+  const locale = { it: 'it-IT', en: 'en-US', de: 'de-DE', fr: 'fr-FR', es: 'es-ES' }[language];
+  const timeFormatter = useMemo(() => new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }), [locale]);
+  const secondsFormatter = useMemo(() => new Intl.DateTimeFormat(locale, { second: '2-digit' }), [locale]);
+  const dateFormatter = useMemo(() => new Intl.DateTimeFormat(locale, { weekday: 'long', day: 'numeric', month: 'long' }), [locale]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), 1000);
     return () => window.clearInterval(timer);
   }, []);
 
-  const time = new Intl.DateTimeFormat('it-IT', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(now);
-  const seconds = new Intl.DateTimeFormat('it-IT', { second: '2-digit' }).format(now);
-  const date = new Intl.DateTimeFormat('it-IT', { weekday: 'long', day: 'numeric', month: 'long' }).format(now);
-  const greeting = now.getHours() < 12 ? 'BUONGIORNO' : now.getHours() < 18 ? 'BUON POMERIGGIO' : 'BUONA SERATA';
+  const time = timeFormatter.format(now);
+  const seconds = secondsFormatter.format(now);
+  const date = dateFormatter.format(now);
+  const greeting = translate(language, now.getHours() < 12 ? 'BUONGIORNO' : now.getHours() < 18 ? 'BUON POMERIGGIO' : 'BUONA SERATA');
 
   return (
     <>
@@ -56,15 +56,16 @@ function Clock({ color }: { color: string }) {
   );
 }
 
-export default function StartPage({ bookmarks, onSearch, onOpen, onAddBookmark, onUpdateBookmark, onRemoveBookmark, onSettings, wallpaperUrl, clockVisible, clockPosition, clockColor, shortcutsVisible, footerVisible, footerText, preview = false }: Props) {
+export default function StartPage({ language, shortcuts, onSearch, onOpen, onAddShortcut, onUpdateShortcut, onRemoveShortcut, onSettings, wallpaperUrl, clockVisible, clockPosition, searchIcon, clockColor, shortcutsVisible, footerVisible, footerText, preview = false }: Props) {
+  const t = (text: string) => translate(language, text);
   const [query, setQuery] = useState('');
   const [adding, setAdding] = useState(false);
   const [title, setTitle] = useState('');
   const [url, setUrl] = useState('');
-  const [editingShortcut, setEditingShortcut] = useState<Bookmark | null>(null);
-  const [contextMenu, setContextMenu] = useState<{ bookmark: Bookmark; x: number; y: number } | null>(null);
+  const [editingShortcut, setEditingShortcut] = useState<StartPageShortcut | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ shortcut: StartPageShortcut; x: number; y: number } | null>(null);
   const [shortcutFeedback, setShortcutFeedback] = useState('');
-  const shortcuts = useMemo(() => bookmarks.slice(0, 4), [bookmarks]);
+  const visibleShortcuts = useMemo(() => shortcuts.slice(0, 4), [shortcuts]);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -91,12 +92,12 @@ export default function StartPage({ bookmarks, onSearch, onOpen, onAddBookmark, 
     setAdding(true);
   };
 
-  const openShortcutContextMenu = (event: MouseEvent<HTMLButtonElement>, bookmark: Bookmark) => {
+  const openShortcutContextMenu = (event: MouseEvent<HTMLButtonElement>, shortcut: StartPageShortcut) => {
     event.preventDefault();
     event.stopPropagation();
     setShortcutFeedback('');
     setContextMenu({
-      bookmark,
+      shortcut,
       x: Math.max(8, Math.min(event.clientX, window.innerWidth - 196)),
       y: Math.max(8, Math.min(event.clientY, window.innerHeight - 92))
     });
@@ -104,9 +105,9 @@ export default function StartPage({ bookmarks, onSearch, onOpen, onAddBookmark, 
 
   const editShortcut = () => {
     if (!contextMenu) return;
-    setEditingShortcut(contextMenu.bookmark);
-    setTitle(contextMenu.bookmark.title);
-    setUrl(contextMenu.bookmark.url);
+    setEditingShortcut(contextMenu.shortcut);
+    setTitle(contextMenu.shortcut.title);
+    setUrl(contextMenu.shortcut.url);
     setShortcutFeedback('');
     setContextMenu(null);
     setAdding(true);
@@ -114,11 +115,13 @@ export default function StartPage({ bookmarks, onSearch, onOpen, onAddBookmark, 
 
   const removeShortcut = async () => {
     if (!contextMenu) return;
-    const bookmark = contextMenu.bookmark;
+    const shortcut = contextMenu.shortcut;
     setContextMenu(null);
     setShortcutFeedback('');
     try {
-      await onRemoveBookmark(bookmark.id);
+      if (!await onRemoveShortcut(shortcut.id)) {
+        setShortcutFeedback('Non è stato possibile rimuovere l’accesso rapido.');
+      }
     } catch (error) {
       console.error('[Umbrella] Could not remove the start-page shortcut:', error);
       setShortcutFeedback('Non è stato possibile rimuovere l’accesso rapido.');
@@ -130,11 +133,15 @@ export default function StartPage({ bookmarks, onSearch, onOpen, onAddBookmark, 
     if (!title.trim() || !url.trim()) return;
     const normalized = /^https?:\/\//i.test(url.trim()) ? url.trim() : `https://${url.trim()}`;
     try {
-      const saved = editingShortcut
-        ? await onUpdateBookmark(editingShortcut.id, title.trim(), normalized)
-        : await onAddBookmark(title.trim(), normalized);
-      if (!saved) {
-        setShortcutFeedback('Controlla l’indirizzo web e riprova.');
+      const result = editingShortcut
+        ? await onUpdateShortcut(editingShortcut.id, title.trim(), normalized)
+        : await onAddShortcut(title.trim(), normalized);
+      if (!result.ok) {
+        setShortcutFeedback(result.reason === 'duplicate'
+          ? 'Questo accesso rapido esiste già.'
+          : result.reason === 'limit'
+            ? 'Puoi aggiungere al massimo 4 accessi rapidi.'
+            : 'Controlla l’indirizzo web e riprova.');
         return;
       }
       closeShortcutDialog();
@@ -150,23 +157,25 @@ export default function StartPage({ bookmarks, onSearch, onOpen, onAddBookmark, 
       <div className="start-atmosphere" aria-hidden="true" />
 
       <div className="start-content">
-        {clockVisible && <div className={`start-clock clock-position-${clockPosition}`}><Clock color={clockColor} /></div>}
+        {clockVisible && <div className={`start-clock clock-position-${clockPosition}`}><Clock color={clockColor} language={language} /></div>}
 
         <form className="home-search" onSubmit={(event) => { event.preventDefault(); onSearch(query); }}>
-          <Search size={19} strokeWidth={1.8} />
+          {searchIcon === 'umbrella'
+            ? <img className="start-search-brand" src="./assets/umbrella.png" alt="" />
+            : <Search className="start-search-brand" size={24} aria-hidden="true" />}
           <input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="Cerca sul web..."
-            aria-label="Cerca con DuckDuckGo o inserisci un indirizzo"
+            placeholder={t('Cerca sul web...')}
+            aria-label={t('Cerca con DuckDuckGo o inserisci un indirizzo')}
           />
           <span className="search-provider">DUCKDUCKGO</span>
-          <button type="submit" aria-label="Cerca"><ArrowUpRight size={18} /></button>
+          <button type="submit" aria-label={t('Cerca')}><ArrowUpRight size={18} /></button>
         </form>
 
-        {shortcutsVisible && <section className="shortcuts-section" aria-label="Accessi rapidi">
+        {shortcutsVisible &&         <section className="shortcuts-section" aria-label={t('Accessi rapidi')}>
           <div className="shortcut-grid">
-            {shortcuts.length > 0 ? shortcuts.map((item) => (
+            {visibleShortcuts.map((item) => (
               <button
                 className="shortcut-card"
                 key={item.id}
@@ -178,16 +187,10 @@ export default function StartPage({ bookmarks, onSearch, onOpen, onAddBookmark, 
                 <span className="shortcut-title">{item.title}</span>
                 <ArrowUpRight className="shortcut-open" size={13} />
               </button>
-            )) : defaults.map(({ title: shortcutTitle, url: shortcutUrl, icon: Icon, tone }) => (
-              <button className="shortcut-card" key={shortcutUrl} onClick={() => onOpen(shortcutUrl)}>
-                <span className={`shortcut-icon ${tone}`}><Icon size={25} strokeWidth={1.8} /></span>
-                <span className="shortcut-title">{shortcutTitle}</span>
-                <ArrowUpRight className="shortcut-open" size={13} />
-              </button>
             ))}
-            {shortcuts.length < 4 && <button className="shortcut-card add-shortcut" onClick={openAddDialog}>
+            {visibleShortcuts.length < 4 && <button className="shortcut-card add-shortcut" onClick={openAddDialog}>
               <span className="shortcut-icon add"><Plus size={25} strokeWidth={1.6} /></span>
-              <span className="shortcut-title">Aggiungi</span>
+              <span className="shortcut-title">{t('Aggiungi')}</span>
             </button>}
           </div>
         </section>}
@@ -198,7 +201,7 @@ export default function StartPage({ bookmarks, onSearch, onOpen, onAddBookmark, 
         <small>— UMBRELLA</small>
       </div>}
 
-      {!preview && <button className="start-settings-button" onClick={onSettings} aria-label="Apri personalizzazione" title="Personalizza Umbrella">
+      {!preview && <button className="start-settings-button" onClick={onSettings} aria-label={t('Apri personalizzazione')} title={t('Personalizza Umbrella')}>
         <Pencil size={19} strokeWidth={1.8} />
       </button>}
 
@@ -212,12 +215,12 @@ export default function StartPage({ bookmarks, onSearch, onOpen, onAddBookmark, 
         <div
           className="shortcut-context-menu"
           role="menu"
-          aria-label={`Opzioni per ${contextMenu.bookmark.title}`}
+          aria-label={`${t('Opzioni per')} ${contextMenu.shortcut.title}`}
           style={{ left: contextMenu.x, top: contextMenu.y }}
           onPointerDown={(event) => event.stopPropagation()}
         >
-          <button role="menuitem" onClick={editShortcut}><Pencil size={15} /> Modifica</button>
-          <button className="remove-shortcut-action" role="menuitem" onClick={() => void removeShortcut()}><Trash2 size={15} /> Rimuovi</button>
+          <button role="menuitem" onClick={editShortcut}><Pencil size={15} /> {t('Modifica')}</button>
+          <button className="remove-shortcut-action" role="menuitem" onClick={() => void removeShortcut()}><Trash2 size={15} /> {t('Rimuovi')}</button>
         </div>
       </div>}
 
@@ -225,11 +228,11 @@ export default function StartPage({ bookmarks, onSearch, onOpen, onAddBookmark, 
 
       {adding && <div className="modal-backdrop" onClick={closeShortcutDialog}>
         <form className="dialog-card" onSubmit={saveShortcut} onClick={(event) => event.stopPropagation()}>
-          <div className="dialog-head"><div><span className="dialog-kicker">PERSONALIZZA</span><h2>{editingShortcut ? 'Modifica accesso rapido' : 'Nuovo accesso rapido'}</h2></div><button type="button" className="icon-button" onClick={closeShortcutDialog} aria-label="Chiudi"><X size={17} /></button></div>
-          <label>Nome<input autoFocus value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Es. Il mio sito" required /></label>
-          <label>Indirizzo web<input value={url} onChange={(event) => setUrl(event.target.value)} placeholder="esempio.com" required /></label>
+          <div className="dialog-head"><div><span className="dialog-kicker">{t('PERSONALIZZA')}</span><h2>{t(editingShortcut ? 'Modifica accesso rapido' : 'Nuovo accesso rapido')}</h2></div><button type="button" className="icon-button" onClick={closeShortcutDialog} aria-label={t('Chiudi')}><X size={17} /></button></div>
+          <label>{t('Nome')}<input autoFocus value={title} onChange={(event) => setTitle(event.target.value)} placeholder={t('Es. Il mio sito')} required /></label>
+          <label>{t('Indirizzo web')}<input value={url} onChange={(event) => setUrl(event.target.value)} placeholder="esempio.com" required /></label>
           {shortcutFeedback && <small className="shortcut-dialog-feedback" role="alert">{shortcutFeedback}</small>}
-          <div className="dialog-actions"><button type="button" className="button-quiet" onClick={closeShortcutDialog}>Annulla</button><button type="submit" className="button-primary"><BookmarkPlus size={15} /> {editingShortcut ? 'Salva modifiche' : 'Salva accesso'}</button></div>
+          <div className="dialog-actions"><button type="button" className="button-quiet" onClick={closeShortcutDialog}>{t('Annulla')}</button><button type="submit" className="button-primary"><BookmarkPlus size={15} /> {t(editingShortcut ? 'Salva modifiche' : 'Salva accesso')}</button></div>
         </form>
       </div>}
     </main>

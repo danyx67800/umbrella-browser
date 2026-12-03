@@ -1,18 +1,34 @@
-import type { BookmarkImportResult, BrowserImportResult, BrowserState, DefaultBrowserResult, ImportBrowserInfo, PermissionRequest, ToolbarPopupKind } from '../../electron/preload';
+import type { BackupResult, BookmarkImportResult, BrowserImportResult, BrowserState, DefaultBrowserResult, ImportBrowserInfo, PermissionRequest, StartPageShortcutResult, TabMemorySnapshot, ToolbarMenuAction, ToolbarMenuPanel, ToolbarPopupKind, UninstallResult } from '../../electron/preload';
 import type { AppSettings, SitePermissionName } from '../../electron/storage';
 import type { UpdateState } from '../../electron/updates';
+import type { VpnActionResult } from '../../electron/preload';
+import type { VpnStatus } from '../../electron/vpn';
 
 declare global {
   interface Window {
     umbrella: {
       getState: () => Promise<BrowserState>;
+      getVpnState: () => Promise<VpnStatus | null>;
+      importVpnProfile: () => Promise<VpnActionResult>;
+      connectVpn: (profileId: string) => Promise<VpnActionResult>;
+      disconnectVpn: () => Promise<VpnActionResult>;
+      removeVpnProfile: (profileId: string) => Promise<VpnActionResult>;
+      openVpnProvider: (target: 'wireguard' | 'proton') => Promise<boolean>;
       openToolbarPopup: (kind: ToolbarPopupKind, bounds: { right: number; bottom: number }) => Promise<boolean>;
+      toolbarMenuAction: (action: ToolbarMenuAction) => Promise<boolean>;
       closeToolbarPopup: () => Promise<boolean>;
+      resizeToolbarPopup: (height: number) => Promise<boolean>;
       openDownloadsHistory: () => Promise<boolean>;
+      getTabMemory: () => Promise<TabMemorySnapshot>;
+      exportBackup: () => Promise<BackupResult>;
+      importBackup: () => Promise<BackupResult>;
+      uninstallUmbrella: () => Promise<UninstallResult>;
       onOpenDownloadsHistory: (callback: () => void) => () => void;
+      onOpenPanelRequest: (callback: (panel: ToolbarMenuPanel) => void) => () => void;
       onState: (callback: (state: BrowserState) => void) => () => void;
       onFocusAddress: (callback: () => void) => () => void;
       onFindRequest: (callback: () => void) => () => void;
+      onStoreInstallRequest: (callback: (extensionId: string) => void) => () => void;
       onPermissionRequest: (callback: (request: PermissionRequest) => void) => () => void;
       onPermissionCancelled: (callback: (ids: string[]) => void) => () => void;
       respondToPermission: (id: string, allowed: boolean) => Promise<boolean>;
@@ -21,6 +37,7 @@ declare global {
       setContentBounds: (bounds: { x: number; y: number; width: number; height: number; visible: boolean; rounded: boolean }) => void;
       navigate: (input: string, tabId?: string) => Promise<boolean>;
       newTab: (url?: string, incognito?: boolean) => Promise<string | null>;
+      toggleIncognitoMode: () => Promise<string>;
       switchTab: (id: string) => Promise<void>;
       closeTab: (id: string) => Promise<void>;
       duplicateTab: (id: string) => Promise<string | null>;
@@ -35,7 +52,11 @@ declare global {
       addBookmark: (title: string, url: string) => Promise<boolean>;
       removeBookmark: (id: string) => Promise<void>;
       updateBookmark: (id: string, title: string, url: string) => Promise<boolean>;
+      addStartPageShortcut: (title: string, url: string) => Promise<StartPageShortcutResult>;
+      updateStartPageShortcut: (id: string, title: string, url: string) => Promise<StartPageShortcutResult>;
+      removeStartPageShortcut: (id: string) => Promise<boolean>;
       removeHistory: (id: string) => Promise<void>;
+      searchHistory: (query: string) => Promise<BrowserState['history']>;
       clearHistory: () => Promise<void>;
       downloadAction: (id: string, action: 'pause' | 'resume' | 'cancel' | 'open' | 'show') => Promise<boolean>;
       updateSettings: (settings: Partial<AppSettings>) => Promise<AppSettings>;
@@ -52,6 +73,7 @@ declare global {
       chooseWallpaper: () => Promise<boolean>;
       resetWallpaper: () => Promise<boolean>;
       addExtension: () => Promise<{ ok: boolean; message: string }>;
+      installStoreExtension: (input: string) => Promise<{ ok: boolean; message: string }>;
       setExtensionEnabled: (id: string, enabled: boolean) => Promise<boolean>;
       removeExtension: (id: string) => Promise<boolean>;
       openExtensionPopup: (id: string, position: { right: number; bottom: number }) => Promise<{ ok: boolean; message?: string }>;

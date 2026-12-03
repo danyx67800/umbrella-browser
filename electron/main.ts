@@ -1,36 +1,79 @@
 import {
-  app, BrowserWindow, WebContentsView, ipcMain, session, dialog, shell, nativeTheme, Notification, Menu, screen, clipboard,
-  type DownloadItem, type Session, type MessageBoxOptions, type MenuItemConstructorOptions
+  app, BrowserWindow, WebContentsView, ipcMain, session, dialog, shell, nativeTheme, Notification, Menu, screen, clipboard, safeStorage,
+  type BrowserWindowConstructorOptions, type DownloadItem, type Session, type WebContents, type MessageBoxOptions,
+  type MenuItemConstructorOptions
 } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
-import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { createRequire } from 'node:module';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
-import fetch from 'cross-fetch';
-import { ElectronBlocker } from '@ghostery/adblocker-electron';
+import type { ElectronBlocker } from '@ghostery/adblocker-electron';
+import { blockedPercentage, pruneAdBlockCache } from './adblock-engine';
+import { registerAdBlockInSession } from './adblock-session';
+import { chromeWebStoreInstallRequestId, chromeWebStorePageExtensionId, parseChromeWebStoreExtensionId } from './chrome-web-store-urls';
 import { parseBookmarkHtml } from './bookmarks';
-import { shouldSuspendTab } from './tab-suspension';
-import { DiscordPresenceController, isValidDiscordClientId } from './discord-presence';
-import { getDatabase, getDataDirectory, loadDatabase, saveDatabase, type Bookmark, type PersistedTab, type SitePermissionName } from './storage';
-import { isGoogleOAuthPopupUrl, isSafeWebUrl, resolveNavigation } from './navigation';
+import { effectiveTabSuspendMinutes, shouldSuspendTab, tabsToSuspendForMemory } from './tab-suspension';
+import { nextWorkspaceTabId, preferredWorkspaceTabId, tabsForWorkspace } from './tab-workspaces';
+import { isValidDiscordClientId } from './discord-presence-settings';
+import { flushDatabaseSaveSync, getDatabase, getDatabaseLoadWarning, getDataDirectory, loadDatabase, saveDatabase, type Bookmark, type PersistedTab, type SitePermissionName, type StartPageShortcut, type Visit } from './storage';
+import { isSafeWebUrl, resolveNavigation } from './navigation';
+import { externalLaunchScheme, isLaunchableExternalProtocol } from './external-protocols';
+import { isBlankPopupUrl, shouldOpenInPopup } from './popups';
+import { calculateExtensionPopupBounds } from './extension-popup-bounds';
+import { browserUserAgent } from './user-agent';
+import { getHttpOrigin, requestOriginFor } from './request-origin';
+import { pruneCompletedDownloads } from './download-retention';
+
+const startupStartedAt = performance.now();
+const startupDiagnosticsEnabled = process.env.UMBRELLA_STARTUP_DIAGNOSTICS === '1';
+let firstPageLoadReported = false;
+
+function logStartupTiming(stage: string) {
+  if (!startupDiagnosticsEnabled) return;
+  console.info(`[Umbrella startup] ${stage}: ${Math.round(performance.now() - startupStartedAt)} ms`);
+}
+
+logStartupTiming('main process initialized');
+
+// A page can try to launch a desktop app several times in a burst (main frame,
+// hidden iframe, redirect). Only the first attempt per scheme is forwarded.
+const recentLaunchSchemes = new Map<string, number>();
+
+function forwardExternalLaunch(url: string) {
+  const scheme = externalLaunchScheme(url);
+  if (!scheme) return;
+  const now = Date.now();
+  for (const [key, at] of recentLaunchSchemes) if (now - at > 10000) recentLaunchSchemes.delete(key);
+  if (now - (recentLaunchSchemes.get(scheme) ?? 0) < 2500) return;
+  recentLaunchSchemes.set(scheme, now);
+  void shell.openExternal(url).catch((error) => {
+    console.warn('[Umbrella] Lancio esterno non riuscito:', error);
+  });
+}
+import { validateStartPageShortcutUrl } from './start-page-shortcuts';
+import { searchHistory } from './history-search';
 import type { AppSettings } from './storage';
-import { discoverBrowserProfiles, importBrowserProfile, registerCustomBrowserProfile } from './browser-import';
 import { PendingPermissionRegistry } from './pending-permissions';
+import { resolveBrowserShortcut, type BrowserShortcutInput } from './keyboard-shortcuts';
+import { findAssociatedHtmlFileUrl, isAllowedAssociatedHtmlNavigation } from './html-file-associations';
 import { buildBrowserContextMenu, type BrowserContextMenuAction } from './context-menu';
 import {
   sanitizeHexColor,
   sanitizeSidebarItemVisibility,
   sanitizeStartPageClockPosition,
+  sanitizeStartPageSearchIcon,
   sanitizeStartPageFooterText,
   sanitizeToolbarItemVisibility
 } from './customization-settings';
 import { getTabNavigationState } from './tab-navigation-state';
-import { autoUpdater } from 'electron-updater';
-import { UpdateController, type AutoUpdaterLike } from './updates';
-import { buildReleaseApiUrls } from './update-assets';
+import { isLanguageCode } from './languages';
+import type { AutoUpdaterLike, UpdateController } from './updates';
+import { WireGuardVpnManager } from './vpn';
 import type { ToolbarPopupKind } from './preload';
 
 app.setAppUserModelId('com.umbrella.browser');
@@ -39,10 +82,13 @@ if (!hasSingleInstanceLock) app.quit();
 
 const DEFAULT_PARTITION = 'persist:umbrella';
 const execFileAsync = promisify(execFile);
-const discordPresence = new DiscordPresenceController();
 const pendingContextSavePaths = new Map<number, { url: string; filePath: string }>();
 // Releases may publish installer assets with different separators or spacing.
 async function fetchReleaseAssetNames(version: string): Promise<string[]> {
+  const [{ default: fetch }, { buildReleaseApiUrls }] = await Promise.all([
+    import('cross-fetch'),
+    import('./update-assets')
+  ]);
   for (const url of buildReleaseApiUrls(version)) {
     const response = await fetch(url, {
       headers: { 'User-Agent': 'Umbrella-Updater', Accept: 'application/vnd.github+json' }
@@ -57,21 +103,75 @@ async function fetchReleaseAssetNames(version: string): Promise<string[]> {
   return [];
 }
 
-// electron-updater types its emitter with literal event names; the controller only
-// needs the structural subset it drives, and tests replace it with a fake.
-const updateController = new UpdateController({
-  updater: autoUpdater as unknown as AutoUpdaterLike,
-  environment: {
-    isPackaged: app.isPackaged,
-    platform: process.platform,
-    portable: !!process.env.PORTABLE_EXECUTABLE_DIR
-  },
-  currentVersion: app.getVersion(),
-  resolveAssetNames: fetchReleaseAssetNames,
-  onChange: (state) => {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('updates:state', state);
+let updateController: UpdateController | null = null;
+let updateControllerLoading: Promise<UpdateController> | null = null;
+let appRequire: ReturnType<typeof createRequire> | null = null;
+
+function getAppRequire() {
+  appRequire ??= createRequire(join(app.getAppPath(), 'package.json'));
+  return appRequire;
+}
+
+function getUpdateController(): Promise<UpdateController> {
+  if (updateController) return Promise.resolve(updateController);
+  if (!updateControllerLoading) {
+    updateControllerLoading = Promise.all([
+      import('./updates')
+    ]).then(([{ UpdateController: Controller }]) => {
+      const { autoUpdater } = getAppRequire()('electron-updater') as { autoUpdater: AutoUpdaterLike };
+      updateController = new Controller({
+        updater: autoUpdater,
+        environment: {
+          isPackaged: app.isPackaged,
+          platform: process.platform,
+          portable: !!process.env.PORTABLE_EXECUTABLE_DIR
+        },
+        currentVersion: app.getVersion(),
+        resolveAssetNames: fetchReleaseAssetNames,
+        onChange: (state) => {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('updates:state', state);
+        }
+      });
+      logStartupTiming('updater modules loaded');
+      return updateController;
+    }).finally(() => {
+      updateControllerLoading = null;
+    });
   }
-});
+  return updateControllerLoading;
+}
+
+type DiscordPresenceController = import('./discord-presence').DiscordPresenceController;
+let discordPresence: DiscordPresenceController | null = null;
+let discordPresenceLoading: Promise<DiscordPresenceController> | null = null;
+let discordPresenceGeneration = 0;
+
+function getDiscordPresenceController(): Promise<DiscordPresenceController> {
+  if (discordPresence) return Promise.resolve(discordPresence);
+  if (!discordPresenceLoading) {
+    discordPresenceLoading = import('./discord-presence').then(({ DiscordPresenceController: Controller }) => {
+      discordPresence = new Controller();
+      logStartupTiming('Discord RPC module loaded');
+      return discordPresence;
+    }).finally(() => {
+      discordPresenceLoading = null;
+    });
+  }
+  return discordPresenceLoading;
+}
+
+function syncDiscordPresence(settings: Pick<AppSettings, 'discordActivityEnabled' | 'discordClientId'>) {
+  const generation = ++discordPresenceGeneration;
+  if (!settings.discordActivityEnabled || !isValidDiscordClientId(settings.discordClientId.trim())) {
+    discordPresence?.sync(settings);
+    return;
+  }
+  void getDiscordPresenceController().then((controller) => {
+    if (generation === discordPresenceGeneration) controller.sync(settings);
+  }).catch((error: unknown) => {
+    console.warn('[Umbrella] Could not load Discord RPC:', error);
+  });
+}
 type Tab = {
   id: string;
   title: string;
@@ -82,10 +182,12 @@ type Tab = {
   faviconUrl: string | null;
   suspended: boolean;
   inactiveSince: number | null;
+  associatedHtmlFile: string | null;
   view: WebContentsView | null;
 };
 type DownloadRecord = {
   id: string;
+  privateTabId?: string;
   filename: string;
   url: string;
   receivedBytes: number;
@@ -102,16 +204,25 @@ let isAppQuitting = false;
 let isMainWindowClosing = false;
 let extensionPopupWindow: BrowserWindow | null = null;
 let extensionPopupId = '';
+let extensionPopupBlurTimer: NodeJS.Timeout | null = null;
 let toolbarPopupWindow: BrowserWindow | null = null;
 let toolbarPopupKind: ToolbarPopupKind | null = null;
+let keepVpnPopupOpenDuringNativeDialog = false;
+let vpnManager: WireGuardVpnManager | null = null;
+const getVpnManager = () => vpnManager ??= new WireGuardVpnManager(getDataDirectory());
 let database = getDatabase();
 let tabs: Tab[] = [];
 let activeTabId = '';
+let lastNormalTabId = '';
+let lastIncognitoTabId = '';
 let contentBounds: ContentBounds = { x: 58, y: 48, width: 800, height: 600, visible: false, rounded: false };
+const MAX_RECENTLY_CLOSED_TABS = 25;
 const recentlyClosed: PersistedTab[] = [];
-const downloads = new Map<string, { record: DownloadRecord; item: DownloadItem }>();
+const downloads = new Map<string, { record: DownloadRecord; item: DownloadItem | null }>();
 const wiredPartitions = new Set<string>();
 const activeSessions = new Map<string, Session>();
+const privateDownloads = new Map<Session, Set<DownloadItem>>();
+const privateSessionsPendingCleanup = new Set<Session>();
 const blockedRequestsByOrigin = new Map<string, Map<string, number>>();
 const blockedRequestCountsByOrigin = new Map<string, number>();
 let blockedRequestUpdateTimer: NodeJS.Timeout | null = null;
@@ -121,12 +232,22 @@ let adBlockerLoading: Promise<ElectronBlocker> | null = null;
 let trackedAdBlocker: ElectronBlocker | null = null;
 let adBlockReady = false;
 let adBlockError: string | null = null;
+let adBlockStatsSaveTimer: NodeJS.Timeout | null = null;
+const adBlockSessionCleanups = new Map<Session, () => void>();
+type PageRequestStats = { requests: number; domains: Set<string>; connectedDomains: Set<string> };
+const pageRequestStatsByOrigin = new Map<string, PageRequestStats>();
 type PendingPermissionRequest = { callback: (allowed: boolean) => void; origin: string; permission: SitePermissionName };
 // Chromium keeps the page blocked until this callback runs, so a request must never
 // stay pending forever: it is answered, cancelled with its tab, or expired.
 const PERMISSION_REQUEST_MAX_AGE_MS = 60_000;
 const pendingPermissionRequests = new PendingPermissionRegistry<PendingPermissionRequest>(PERMISSION_REQUEST_MAX_AGE_MS);
 let permissionRequestSweepTimer: NodeJS.Timeout | null = null;
+let adBlockerStartupTimer: NodeJS.Timeout | null = null;
+let adBlockerStarted = false;
+let lastMemorySuspensionAt = 0;
+// webContents id -> tab, so the blocking hooks stop scanning every tab on every
+// single network request.
+const contentsTabIndex = new Map<number, Tab>();
 const sitePermissionNames: SitePermissionName[] = ['media', 'geolocation', 'notifications', 'clipboard-read', 'midiSysex'];
 
 const activeTab = () => tabs.find((tab) => tab.id === activeTabId) ?? null;
@@ -134,15 +255,28 @@ const tabWebContents = (tab: Tab) => {
   const contents = tab.view?.webContents;
   return contents && !contents.isDestroyed() ? contents : null;
 };
-const getHttpOrigin = (value: string | null | undefined) => {
-  if (!value) return null;
-  try {
-    const url = new URL(value);
-    return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null;
-  } catch {
-    return null;
-  }
-};
+
+function finishPrivateSessionCleanup(ses: Session) {
+  const pendingDownloads = privateDownloads.get(ses);
+  if (pendingDownloads?.size) return;
+  const partition = [...activeSessions].find(([, activeSession]) => activeSession === ses)?.[0];
+  if (!partition) return;
+  privateSessionsPendingCleanup.delete(ses);
+  disableAdBlockingInSession(ses);
+  activeSessions.delete(partition);
+  wiredPartitions.delete(partition);
+  privateDownloads.delete(ses);
+  void ses.clearStorageData()
+    .then(() => ses.clearCache())
+    .catch((error) => console.warn('[Umbrella] Could not clear a closed private session:', error));
+}
+
+function requestPrivateSessionCleanup(partition: string) {
+  const ses = activeSessions.get(partition);
+  if (!ses) return;
+  privateSessionsPendingCleanup.add(ses);
+  finishPrivateSessionCleanup(ses);
+}
 const toTabInfo = (tab: Tab) => ({
   id: tab.id, title: tab.title || 'Nuova scheda', url: tab.url,
   isNewTab: !tab.url, loading: tab.loading,
@@ -150,18 +284,36 @@ const toTabInfo = (tab: Tab) => ({
   audible: tab.audible, incognito: tab.incognito, faviconUrl: tab.faviconUrl, suspended: tab.suspended
 });
 
-const currentDownloads = () => [...downloads.values()].map(({ record }) => ({ ...record }));
+const currentDownloads = () => {
+  const privateMode = !!activeTab()?.incognito;
+  return [...downloads.values()]
+    .filter(({ record }) => !record.privateTabId || privateMode)
+    .map(({ record }) => {
+      const { privateTabId: _privateTabId, ...visibleRecord } = record;
+      return { ...visibleRecord };
+    });
+};
 
 function getSitePrivacyState() {
   const tab = activeTab();
   const origin = tab?.incognito ? null : getHttpOrigin(tab?.url);
   const trackers = origin ? blockedRequestsByOrigin.get(origin) : undefined;
+  const pageStats = origin ? pageRequestStatsByOrigin.get(origin) : undefined;
+  const blockedRequestCount = origin ? blockedRequestCountsByOrigin.get(origin) ?? 0 : 0;
+  const knownDomainCount = pageStats?.domains.size ?? 0;
   return {
     origin,
     permissions: origin ? { ...database.settings.sitePermissions[origin] } : {},
     adBlockEnabled: database.settings.adBlockEnabled,
     adBlockExcluded: origin ? database.settings.adBlockExcludedSites.includes(origin) : false,
-    blockedRequestCount: origin ? blockedRequestCountsByOrigin.get(origin) ?? 0 : 0,
+    blockedRequestCount,
+    pageRequestCount: pageStats?.requests ?? 0,
+    connectedDomainCount: pageStats?.connectedDomains.size ?? 0,
+    knownDomainCount,
+    blockedTotal: database.adBlockStats.blockedRequests,
+    requestTotal: database.adBlockStats.totalRequests,
+    blockedPagePercent: blockedPercentage(blockedRequestCount, pageStats?.requests ?? 0),
+    blockedTotalPercent: blockedPercentage(database.adBlockStats.blockedRequests, database.adBlockStats.totalRequests),
     blockedTrackers: trackers
       ? [...trackers.entries()].map(([hostname, count]) => ({ hostname, count })).sort((left, right) => right.count - left.count).slice(0, 20)
       : []
@@ -180,7 +332,43 @@ function isSiteAdBlockExcluded(origin: string | null) {
   return !!origin && database.settings.adBlockExcludedSites.includes(origin);
 }
 
-function recordBlockedRequest(origin: string, requestUrl: string) {
+const hostnameOf = (value: string) => {
+  try { return new URL(value).hostname; } catch { return ''; }
+};
+
+function scheduleAdBlockStatsSave() {
+  if (adBlockStatsSaveTimer) return;
+  adBlockStatsSaveTimer = setTimeout(() => {
+    adBlockStatsSaveTimer = null;
+    saveDatabase();
+  }, 30_000);
+}
+
+function pageStatsFor(origin: string) {
+  let stats = pageRequestStatsByOrigin.get(origin);
+  if (!stats) {
+    stats = { requests: 0, domains: new Set(), connectedDomains: new Set() };
+    pageRequestStatsByOrigin.set(origin, stats);
+  }
+  if (pageRequestStatsByOrigin.size > 80) {
+    const oldest = pageRequestStatsByOrigin.keys().next().value;
+    if (oldest && oldest !== origin) pageRequestStatsByOrigin.delete(oldest);
+  }
+  return stats;
+}
+
+function resetPageRequestStats(origin: string | null) {
+  if (!origin) return;
+  pageRequestStatsByOrigin.delete(origin);
+  blockedRequestCountsByOrigin.delete(origin);
+  blockedRequestsByOrigin.delete(origin);
+}
+
+function recordBlockedRequest(origin: string, requestUrl: string, countsTowardsPage: boolean) {
+  database.adBlockStats.blockedRequests += 1;
+  scheduleAdBlockStatsSave();
+  if (!countsTowardsPage) return;
+
   let hostname = '';
   try { hostname = new URL(requestUrl).hostname; } catch { return; }
   if (!hostname) return;
@@ -215,22 +403,36 @@ function installAdBlockerTracking(blocker: ElectronBlocker) {
   const originalInjectCosmetics = blocker.onInjectCosmeticFilters.bind(blocker);
 
   blocker.onBeforeRequest = (details, callback) => {
-    const tab = tabs.find((item) => tabWebContents(item)?.id === details.webContentsId);
-    const origin = tab?.incognito ? null : (details.resourceType === 'mainFrame' ? getHttpOrigin(details.url) : null)
-      ?? getHttpOrigin(tab?.url) ?? getHttpOrigin(details.initiatorOrigin) ?? getHttpOrigin(details.referrer);
+    const tab = contentsTabIndex.get(details.webContentsId ?? -1);
+    const origin = requestOriginFor(details, tab?.url, !!tab?.incognito);
     if (isSiteAdBlockExcluded(origin)) {
       callback({});
       return;
     }
+    const countsTowardsPage = !!origin && details.resourceType !== 'mainFrame';
+    const pageStats = countsTowardsPage ? pageStatsFor(origin!) : null;
+    const hostname = countsTowardsPage ? hostnameOf(details.url) : '';
+    if (pageStats) {
+      pageStats.requests += 1;
+      if (hostname) pageStats.domains.add(hostname);
+    }
+    if (origin) {
+      database.adBlockStats.totalRequests += 1;
+      scheduleAdBlockStatsSave();
+    }
     originalBeforeRequest(details, (response) => {
-      if (response.cancel && origin) recordBlockedRequest(origin, details.url);
+      const blocked = !!response.cancel || !!response.redirectURL;
+      if (blocked && origin) {
+        recordBlockedRequest(origin, details.url, countsTowardsPage);
+      } else if (pageStats && hostname) {
+        pageStats.connectedDomains.add(hostname);
+      }
       callback(response);
     });
   };
   blocker.onHeadersReceived = (details, callback) => {
-    const tab = tabs.find((item) => tabWebContents(item)?.id === details.webContentsId);
-    const origin = tab?.incognito ? null : (details.resourceType === 'mainFrame' ? getHttpOrigin(details.url) : null)
-      ?? getHttpOrigin(tab?.url) ?? getHttpOrigin(details.initiatorOrigin) ?? getHttpOrigin(details.referrer);
+    const tab = contentsTabIndex.get(details.webContentsId ?? -1);
+    const origin = requestOriginFor(details, tab?.url, !!tab?.incognito);
     if (isSiteAdBlockExcluded(origin)) {
       callback({});
       return;
@@ -241,6 +443,35 @@ function installAdBlockerTracking(blocker: ElectronBlocker) {
     if (isSiteAdBlockExcluded(getHttpOrigin(url))) return Promise.resolve();
     return originalInjectCosmetics(event, url, message);
   };
+}
+
+function getAdBlockPreloadPath(): string {
+  try {
+    return getAppRequire().resolve('@ghostery/adblocker-electron-preload');
+  } catch (error) {
+    console.warn('[Umbrella] Could not locate the ad blocker preload script:', error);
+    return '';
+  }
+}
+
+function enableAdBlockingInSession(ses: Session) {
+  const blocker = adBlocker;
+  if (!blocker || adBlockSessionCleanups.has(ses)) return;
+  try {
+    adBlockSessionCleanups.set(ses, registerAdBlockInSession(ses, blocker, getAdBlockPreloadPath(), {
+      onBeforeRequest: (details, callback) => blocker.onBeforeRequest(details, callback),
+      onHeadersReceived: (details, callback) => blocker.onHeadersReceived(details, callback)
+    }));
+  } catch (error) {
+    console.warn('[Umbrella] Could not enable ad blocking in a session:', error);
+  }
+}
+
+function disableAdBlockingInSession(ses: Session) {
+  const cleanup = adBlockSessionCleanups.get(ses);
+  if (!cleanup) return;
+  adBlockSessionCleanups.delete(ses);
+  try { cleanup(); } catch (error) { console.warn('[Umbrella] Could not disable ad blocking in a session:', error); }
 }
 
 function getExtensionsInfo() {
@@ -289,13 +520,17 @@ function getWallpaperUrl() {
   return wallpaperPath && existsSync(wallpaperPath) ? pathToFileURL(wallpaperPath).href : null;
 }
 
+function startAdBlocker() {
+  if (adBlockerStarted) return;
+  adBlockerStarted = true;
+  if (adBlockerStartupTimer) { clearTimeout(adBlockerStartupTimer); adBlockerStartupTimer = null; }
+  void syncAdBlocker();
+}
+
 async function syncAdBlocker() {
+  adBlockerStarted = true;
   if (!database.settings.adBlockEnabled) {
-    if (adBlocker) {
-      for (const ses of activeSessions.values()) {
-        try { adBlocker.disableBlockingInSession(ses); } catch (error) { console.warn('[Umbrella] Could not disable ad blocking:', error); }
-      }
-    }
+    for (const ses of activeSessions.values()) disableAdBlockingInSession(ses);
     adBlockReady = false;
     adBlockError = null;
     emitState();
@@ -307,10 +542,19 @@ async function syncAdBlocker() {
       if (!adBlockerLoading) {
         const filterDirectory = join(getDataDirectory(), 'filters');
         mkdirSync(filterDirectory, { recursive: true });
-        adBlockerLoading = ElectronBlocker.fromPrebuiltAdsAndTracking(fetch, {
-          path: join(filterDirectory, 'adblock-engine.bin'),
-          read: (filePath: string) => readFile(filePath),
-          write: (filePath: string, data: Uint8Array) => writeFile(filePath, data)
+        const cachePath = join(filterDirectory, 'adblock-engine.bin');
+        // Filter lists change daily; a cached engine older than a few days is dropped.
+        pruneAdBlockCache(cachePath);
+        adBlockerLoading = Promise.all([
+          import('@ghostery/adblocker-electron'),
+          import('cross-fetch')
+        ]).then(([{ ElectronBlocker }, { default: fetch }]) => {
+          logStartupTiming('Ghostery blocker module loaded');
+          return ElectronBlocker.fromPrebuiltFull(fetch, {
+            path: cachePath,
+            read: (filePath: string) => readFile(filePath),
+            write: (filePath: string, data: Uint8Array) => writeFile(filePath, data)
+          });
         }).finally(() => { adBlockerLoading = null; });
       }
       adBlocker = await adBlockerLoading;
@@ -321,13 +565,13 @@ async function syncAdBlocker() {
     }
     // Respect a toggle changed while the filter engine was being loaded.
     if (!database.settings.adBlockEnabled) {
-      for (const ses of activeSessions.values()) adBlocker.disableBlockingInSession(ses);
+      for (const ses of activeSessions.values()) disableAdBlockingInSession(ses);
       adBlockReady = false;
       adBlockError = null;
       emitState();
       return;
     }
-    for (const ses of activeSessions.values()) adBlocker.enableBlockingInSession(ses);
+    for (const ses of activeSessions.values()) enableAdBlockingInSession(ses);
     adBlockReady = true;
     adBlockError = null;
   } catch (error) {
@@ -350,8 +594,7 @@ function readExtensionManifest(extensionDirectory: string) {
 async function restoreInstalledExtensions() {
   const ses = session.fromPartition(DEFAULT_PARTITION, { cache: true });
   let changed = false;
-  for (const item of database.extensions) {
-    if (!item.enabled) continue;
+  await Promise.all(database.extensions.filter((item) => item.enabled).map(async (item) => {
     try {
       if (!existsSync(item.path)) throw new Error('Cartella estensione non trovata.');
       const loaded = await ses.extensions.loadExtension(item.path);
@@ -363,16 +606,27 @@ async function restoreInstalledExtensions() {
       changed = true;
       console.warn(`[Umbrella] Extension ${item.name} was not restored:`, error);
     }
-  }
+  }));
   if (changed) saveDatabase();
 }
 
-function getBrowserState() {
+// The history list is by far the heaviest field of the state payload (500
+// entries, up to ~190 KB). It is only sent when it actually changed: every tab
+// event (loading, title, favicon, navigation) used to serialise it again.
+let historyRevision = 0;
+let sentHistoryRevision = -1;
+
+function touchHistory() { historyRevision += 1; }
+
+function getBrowserState(includeHistory = historyRevision !== sentHistoryRevision) {
+  if (includeHistory) sentHistoryRevision = historyRevision;
   return {
     version: app.getVersion(),
     tabs: tabs.map(toTabInfo), activeTabId,
     bookmarks: database.bookmarks,
-    history: database.history.slice(0, 500),
+    startPageShortcuts: database.startPageShortcuts,
+    ...(includeHistory ? { history: database.history.slice(0, 500) } : {}),
+    historyCount: database.history.length,
     downloads: currentDownloads(),
     settings: database.settings,
     wallpaperUrl: getWallpaperUrl(),
@@ -383,10 +637,26 @@ function getBrowserState() {
   };
 }
 
+// A single navigation fires did-start-loading, title, favicon, did-navigate and
+// did-stop-loading: each one used to build and send a full state payload.
+let pendingStatePush: NodeJS.Timeout | null = null;
+let startupStateReady = true;
+let startupStatePromise: Promise<void> = Promise.resolve();
+let startupStatePushPending = false;
+
 function emitState() {
-  const state = getBrowserState();
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('browser:state', state);
-  if (toolbarPopupWindow && !toolbarPopupWindow.isDestroyed()) toolbarPopupWindow.webContents.send('browser:state', state);
+  if (!startupStateReady) {
+    startupStatePushPending = true;
+    return;
+  }
+  if (pendingStatePush) return;
+  pendingStatePush = setTimeout(() => {
+    pendingStatePush = null;
+    const state = getBrowserState();
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('browser:state', state);
+    if (toolbarPopupWindow && !toolbarPopupWindow.isDestroyed()) toolbarPopupWindow.webContents.send('browser:state', state);
+  }, 16);
+  pendingStatePush.unref?.();
 }
 
 function persistSession() {
@@ -402,9 +672,49 @@ function updateTab(tab: Tab, patch: Partial<Pick<Tab, 'title' | 'url' | 'loading
   emitState();
 }
 
+// Pages that go fullscreen (every video player does) raise
+// enter-html-full-screen on their own WebContents. Electron only resizes a
+// BrowserWindow's built-in page for that, so a tab view would stay in its small
+// rectangle: the window is put in fullscreen and the view is stretched over the
+// whole client area, hiding the browser chrome until the page leaves it again.
+let htmlFullscreenTabId: string | null = null;
+let htmlFullscreenExpandedWindow = false;
+
+function setHtmlFullscreen(tabId: string | null) {
+  const hadFullscreenTab = !!htmlFullscreenTabId;
+  const windowWasExpanded = htmlFullscreenExpandedWindow;
+  htmlFullscreenTabId = tabId;
+  if (!tabId) htmlFullscreenExpandedWindow = false;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (tabId && !mainWindow.isFullScreen()) {
+      htmlFullscreenExpandedWindow = true;
+      mainWindow.setFullScreen(true);
+    } else if (!tabId && hadFullscreenTab && windowWasExpanded) {
+      mainWindow.setFullScreen(false);
+    }
+  }
+  applyContentViewVisibility();
+}
+
 function applyContentViewVisibility() {
   for (const tab of tabs) {
     if (tab.view && tabWebContents(tab)) tab.view.setVisible(false);
+  }
+  if (htmlFullscreenTabId) {
+    const fullscreenTab = tabs.find((tab) => tab.id === htmlFullscreenTabId);
+    if (fullscreenTab?.view && tabWebContents(fullscreenTab) && mainWindow && !mainWindow.isDestroyed()) {
+      const [width, height] = mainWindow.getContentSize();
+      fullscreenTab.view.setBorderRadius(0);
+      fullscreenTab.view.setBounds({
+        x: 0,
+        y: 0,
+        width: Math.max(1, Math.round(width)),
+        height: Math.max(1, Math.round(height))
+      });
+      fullscreenTab.view.setVisible(true);
+      return;
+    }
+    htmlFullscreenTabId = null;
   }
   const current = activeTab();
   if (current?.view && tabWebContents(current) && contentBounds.visible && mainWindow && !mainWindow.isMinimized()) {
@@ -423,14 +733,16 @@ function addHistory(tab: Tab) {
   if (tab.incognito || !isSafeWebUrl(tab.url)) return;
   database.history.unshift({ id: randomUUID(), title: tab.title || tab.url, url: tab.url, visitedAt: Date.now() });
   database.history = database.history.slice(0, 5000);
+  touchHistory();
   saveDatabase();
 }
 
-function handleDownload(partitionSession: Session, item: DownloadItem, isPrivate: boolean, savePathOverride?: string) {
+function handleDownload(partitionSession: Session, item: DownloadItem, isPrivate: boolean, savePathOverride?: string, privateTabId?: string) {
   if (savePathOverride) item.setSavePath(savePathOverride);
   const id = randomUUID();
   const record: DownloadRecord = {
     id,
+    ...(isPrivate && privateTabId ? { privateTabId } : {}),
     filename: item.getFilename(),
     url: item.getURL(),
     receivedBytes: item.getReceivedBytes(),
@@ -440,8 +752,18 @@ function handleDownload(partitionSession: Session, item: DownloadItem, isPrivate
     paused: false,
     savePath: item.getSavePath()
   };
+  if (isPrivate) {
+    const items = privateDownloads.get(partitionSession) ?? new Set<DownloadItem>();
+    items.add(item);
+    privateDownloads.set(partitionSession, items);
+    item.once('done', () => {
+      items.delete(item);
+      if (!items.size) privateDownloads.delete(partitionSession);
+      if (privateSessionsPendingCleanup.has(partitionSession)) finishPrivateSessionCleanup(partitionSession);
+    });
+  }
   downloads.set(id, { record, item });
-  emitState();
+  if (!isPrivate || activeTab()?.incognito) emitState();
 
   const settings = database.settings;
   if (savePathOverride) {
@@ -454,7 +776,7 @@ function handleDownload(partitionSession: Session, item: DownloadItem, isPrivate
       if (choice.canceled || !choice.filePath) item.cancel();
       else item.setSavePath(choice.filePath);
       record.savePath = choice.filePath ?? '';
-      emitState();
+      if (!isPrivate || activeTab()?.incognito) emitState();
     }).catch(() => item.cancel());
   }
 
@@ -484,7 +806,7 @@ function handleDownload(partitionSession: Session, item: DownloadItem, isPrivate
       && smoothedBytesPerSecond > 0
       ? Math.ceil((record.totalBytes - record.receivedBytes) / smoothedBytesPerSecond)
       : null;
-    emitState();
+    if (!isPrivate || activeTab()?.incognito) emitState();
   });
   item.once('done', (_event, state) => {
     record.receivedBytes = item.getReceivedBytes();
@@ -493,29 +815,38 @@ function handleDownload(partitionSession: Session, item: DownloadItem, isPrivate
     record.savePath = item.getSavePath();
     record.state = state;
     record.remainingSeconds = null;
-    emitState();
+    const download = downloads.get(id);
+    if (download) download.item = null;
+    pruneCompletedDownloads(downloads, (download) => download.record.state);
+    if (!isPrivate || activeTab()?.incognito) emitState();
     if (state === 'completed' && !isPrivate && database.settings.downloadNotifications && Notification.isSupported()) {
       new Notification({ title: 'Download completato', body: record.filename }).show();
     }
   });
 }
 
-function configureSession(partition: string, isPrivate: boolean) {
+function configureSession(partition: string, isPrivate: boolean, privateTabId?: string) {
   const ses = session.fromPartition(partition, { cache: true });
+  // Google refuses its sign-in flow when the user agent advertises Electron as
+  // an embedded webview; pages get the plain Chrome identity of this engine.
+  ses.setUserAgent(browserUserAgent(ses.getUserAgent(), 'umbrella'));
   activeSessions.set(partition, ses);
   if (wiredPartitions.has(partition)) return ses;
   wiredPartitions.add(partition);
-  if (adBlocker && database.settings.adBlockEnabled) {
-    try { adBlocker.enableBlockingInSession(ses); } catch (error) { console.warn('[Umbrella] Could not enable ad blocking in session:', error); }
-  }
+  if (adBlocker && database.settings.adBlockEnabled) enableAdBlockingInSession(ses);
 
   ses.on('will-download', (_event, item, webContents) => {
     const pending = webContents ? pendingContextSavePaths.get(webContents.id) : undefined;
     const savePath = pending?.url === item.getURL() ? pending.filePath : undefined;
     if (savePath && webContents) pendingContextSavePaths.delete(webContents.id);
-    handleDownload(ses, item, isPrivate, savePath);
+    handleDownload(ses, item, isPrivate, savePath, privateTabId);
   });
   ses.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    // Video players (YouTube, Twitch, Vimeo, ...) need the fullscreen
+    // permission before they can fill the screen. Browsers grant it without a
+    // prompt, so Umbrella does the same instead of silently refusing to enter
+    // fullscreen when the user clicks the player button.
+    if (permission === 'fullscreen') return callback(true);
     const supportedPermission = sitePermissionNames.find((item) => item === permission);
     if (!supportedPermission || isPrivate) return callback(false);
     if (!mainWindow || mainWindow.isDestroyed()) return callback(false);
@@ -530,12 +861,108 @@ function configureSession(partition: string, isPrivate: boolean) {
     try { hostname = new URL(origin).hostname || origin; } catch {}
     mainWindow.webContents.send('permissions:request', {
       id,
+      tabId,
       permission: supportedPermission,
       origin,
       hostname
     });
   });
   return ses;
+}
+
+// The sign-in popup allowlist can be switched off in settings; a page that asks
+// for a window explicitly (window.open with features) keeps working anyway.
+function canOpenPopup(url: string, disposition: string) {
+  if (!shouldOpenInPopup(url, disposition)) return false;
+  if (!isBlankPopupUrl(url) && !isSafeWebUrl(url)) return false;
+  return database.settings.authPopupsEnabled || disposition === 'new-window';
+}
+
+function popupWindowOptions(ses: Session, owner: BrowserWindow): BrowserWindowConstructorOptions {
+  return {
+    parent: owner,
+    width: 900,
+    height: 720,
+    minWidth: 460,
+    minHeight: 520,
+    autoHideMenuBar: true,
+    title: 'Accesso',
+    webPreferences: { session: ses, nodeIntegration: false, contextIsolation: true, sandbox: true }
+  };
+}
+
+// Popups are ordinary browser windows, but they still must not navigate to
+// file: or other local schemes, and launcher URLs have to reach Windows.
+function guardPopupWindow(popup: BrowserWindow, ses: Session, incognito: boolean) {
+  const childContents = popup.webContents;
+  childContents.setWindowOpenHandler(({ url, disposition }) => {
+    if (isLaunchableExternalProtocol(url)) { forwardExternalLaunch(url); return { action: 'deny' }; }
+    if (url.startsWith('mailto:')) { void shell.openExternal(url); return { action: 'deny' }; }
+    if (canOpenPopup(url, disposition)) {
+      return { action: 'allow', overrideBrowserWindowOptions: popupWindowOptions(ses, popup) };
+    }
+    if (isSafeWebUrl(url)) createTab(url, incognito);
+    return { action: 'deny' };
+  });
+  childContents.on('did-create-window', (child) => guardPopupWindow(child, ses, incognito));
+  childContents.on('will-navigate', (event, url) => {
+    if (isLaunchableExternalProtocol(url)) { event.preventDefault(); forwardExternalLaunch(url); return; }
+    if (!isSafeWebUrl(url) && url !== 'about:blank') event.preventDefault();
+  });
+  childContents.on('will-frame-navigate', (details) => {
+    if (!isLaunchableExternalProtocol(details.url)) return;
+    details.preventDefault();
+    forwardExternalLaunch(details.url);
+  });
+  childContents.on('did-start-navigation', (details) => {
+    if (isLaunchableExternalProtocol(details.url)) forwardExternalLaunch(details.url);
+  });
+}
+
+function isAllowedTabNavigation(tab: Tab, value: string) {
+  return isSafeWebUrl(value)
+    || value === 'about:blank'
+    || isAllowedAssociatedHtmlNavigation(tab.associatedHtmlFile, value);
+}
+
+function printCurrentPage() {
+  const contents = currentTabView();
+  if (!contents || contents.isDestroyed()) return false;
+  contents.print({}, (success, failureReason) => {
+    if (!success) console.warn('[Umbrella] Could not print the page:', failureReason);
+  });
+  return true;
+}
+
+function handleBrowserShortcut(event: { preventDefault: () => void }, input: BrowserShortcutInput) {
+  const action = resolveBrowserShortcut(input);
+  if (!action) return;
+  event.preventDefault();
+  const current = activeTab();
+  if (action === 'focus-address') {
+    mainWindow?.webContents.send('ui:focus-address');
+  } else if (action === 'new-private-tab') {
+    toggleIncognitoMode();
+  } else if (action === 'restore-tab') {
+    const previous = recentlyClosed.shift();
+    if (previous) createTab(previous.url, false, true, null, previous.title);
+  } else if (action === 'new-tab') {
+    createTab();
+  } else if (action === 'close-tab') {
+    if (current) closeTab(current.id);
+  } else if (action === 'reload') {
+    currentTabView()?.reload();
+  } else if (action === 'find') {
+    mainWindow?.webContents.send('ui:find');
+  } else if (action === 'history' || action === 'downloads') {
+    mainWindow?.webContents.send('ui:open-panel', action);
+  } else if (action === 'print') {
+    printCurrentPage();
+  } else if (action === 'previous-tab' || action === 'next-tab') {
+    const offset = action === 'previous-tab' ? -1 : 1;
+    const currentWorkspace = current?.incognito ?? false;
+    switchTab(nextWorkspaceTabId(tabs, activeTabId, currentWorkspace, offset));
+  }
 }
 
 function createPageView(tab: Tab): WebContentsView | null {
@@ -547,7 +974,7 @@ function createPageView(tab: Tab): WebContentsView | null {
     tab.view = null;
   }
   const partition = tab.incognito ? `umbrella-private-${tab.id}` : DEFAULT_PARTITION;
-  const ses = configureSession(partition, tab.incognito);
+  const ses = configureSession(partition, tab.incognito, tab.incognito ? tab.id : undefined);
   const view = new WebContentsView({
     webPreferences: {
       partition,
@@ -555,7 +982,8 @@ function createPageView(tab: Tab): WebContentsView | null {
       contextIsolation: true,
       sandbox: true,
       webSecurity: true,
-      spellcheck: true
+      // Every renderer used to start its own spellchecker and dictionary set.
+      spellcheck: false
     }
   });
   tab.view = view;
@@ -563,27 +991,42 @@ function createPageView(tab: Tab): WebContentsView | null {
   view.setVisible(false);
 
   const contents = view.webContents;
+  contents.once('did-finish-load', () => {
+    if (firstPageLoadReported) return;
+    firstPageLoadReported = true;
+    logStartupTiming('first web page loaded');
+  });
+  contentsTabIndex.set(contents.id, tab);
   contents.setBackgroundThrottling(true);
-  contents.setWindowOpenHandler(({ url }) => {
-    if (isGoogleOAuthPopupUrl(url)) {
-      return {
-        action: 'allow',
-        overrideBrowserWindowOptions: {
-          parent: ownerWindow,
-          width: 900,
-          height: 700,
-          minWidth: 480,
-          minHeight: 520,
-          autoHideMenuBar: true,
-          title: 'Accedi con Google',
-          webPreferences: { session: ses }
-        }
-      };
+  contents.on('enter-html-full-screen', () => setHtmlFullscreen(tab.id));
+  contents.on('leave-html-full-screen', () => {
+    if (htmlFullscreenTabId === tab.id) setHtmlFullscreen(null);
+  });
+  // Esc has to leave the page's fullscreen even when the page itself does not
+  // listen for it, or the browser chrome would stay hidden.
+  contents.on('before-input-event', (event, input) => {
+    if (htmlFullscreenTabId !== tab.id || input.type !== 'keyDown' || input.key !== 'Escape') return;
+    event.preventDefault();
+    contents.executeJavaScript('document.exitFullscreen().catch(() => {})').catch(() => {});
+    // The page normally reports leave-html-full-screen right away; if it does
+    // not, the browser chrome must not stay hidden behind the stretched view.
+    const fallback = setTimeout(() => {
+      if (htmlFullscreenTabId === tab.id) setHtmlFullscreen(null);
+    }, 600);
+    fallback.unref?.();
+  });
+  contents.setWindowOpenHandler(({ url, disposition }) => {
+    if (isLaunchableExternalProtocol(url)) { forwardExternalLaunch(url); return { action: 'deny' }; }
+    if (url.startsWith('mailto:')) { void shell.openExternal(url); return { action: 'deny' }; }
+    // Sign-in flows end with window.opener.postMessage() inside the popup, so
+    // they need a real child window: a tab has no opener and the flow dies.
+    if (canOpenPopup(url, disposition)) {
+      return { action: 'allow', overrideBrowserWindowOptions: popupWindowOptions(ses, ownerWindow) };
     }
     if (isSafeWebUrl(url)) createTab(url, tab.incognito);
-    else if (url.startsWith('mailto:')) void shell.openExternal(url);
     return { action: 'deny' };
   });
+  contents.on('did-create-window', (child) => guardPopupWindow(child, ses, tab.incognito));
   contents.on('context-menu', (event, params) => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     event.preventDefault();
@@ -591,8 +1034,8 @@ function createPageView(tab: Tab): WebContentsView | null {
     const linkURL = typeof params.linkURL === 'string' && isSafeWebUrl(params.linkURL) ? params.linkURL : null;
     const imageURL = typeof params.srcURL === 'string' && isSafeWebUrl(params.srcURL) ? params.srcURL : null;
     const menuItems = buildBrowserContextMenu({
-      canGoBack: contents.canGoBack(),
-      canGoForward: contents.canGoForward(),
+      canGoBack: contents.navigationHistory.canGoBack(),
+      canGoForward: contents.navigationHistory.canGoForward(),
       hasImageContents: params.hasImageContents || params.mediaType === 'image',
       imageURL,
       isEditable: params.isEditable,
@@ -600,7 +1043,7 @@ function createPageView(tab: Tab): WebContentsView | null {
       selectionText: params.selectionText
     });
     const actions: Record<BrowserContextMenuAction, () => void> = {
-      back: () => { if (contents.canGoBack()) contents.goBack(); },
+      back: () => { if (contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack(); },
       'copy-image': () => contents.copyImageAt(params.x, params.y),
       'copy-image-address': () => { if (imageURL) clipboard.writeText(imageURL); },
       'copy-link': () => { if (linkURL) clipboard.writeText(linkURL); },
@@ -608,7 +1051,7 @@ function createPageView(tab: Tab): WebContentsView | null {
         if (params.isEditable) contents.copy();
         else if (params.selectionText) clipboard.writeText(params.selectionText);
       },
-      forward: () => { if (contents.canGoForward()) contents.goForward(); },
+      forward: () => { if (contents.navigationHistory.canGoForward()) contents.navigationHistory.goForward(); },
       inspect: () => contents.inspectElement(params.x, params.y),
       'open-image': () => { if (imageURL) createTab(imageURL, tab.incognito); },
       'open-link': () => { if (linkURL) createTab(linkURL, tab.incognito); },
@@ -632,6 +1075,7 @@ function createPageView(tab: Tab): WebContentsView | null {
     Menu.buildFromTemplate(template).popup({ window: mainWindow });
   });
   contents.once('destroyed', () => {
+    contentsTabIndex.delete(contents.id);
     pendingContextSavePaths.delete(contents.id);
     if (tab.view !== view) return;
     try { view.setVisible(false); } catch { /* view is already destroyed */ }
@@ -644,11 +1088,40 @@ function createPageView(tab: Tab): WebContentsView | null {
     closeTab(tab.id);
   });
   contents.on('will-navigate', (event, url) => {
+    const storeInstallId = chromeWebStoreInstallRequestId(url);
+    if (storeInstallId && chromeWebStorePageExtensionId(contents.getURL()) === storeInstallId) {
+      event.preventDefault();
+      mainWindow?.webContents.send('extensions:store-install-request', storeInstallId);
+      return;
+    }
     if (url.startsWith('mailto:')) { event.preventDefault(); void shell.openExternal(url); return; }
-    if (!isSafeWebUrl(url) && url !== 'about:blank') event.preventDefault();
+    // Game launchers (Roblox, Steam, Epic, ...) are handed to Windows instead of
+    // being loaded as a page: Electron would otherwise drop the navigation.
+    if (isLaunchableExternalProtocol(url)) { event.preventDefault(); forwardExternalLaunch(url); return; }
+    if (!isAllowedTabNavigation(tab, url)) event.preventDefault();
+  });
+  // Roblox and other launchers can start the handoff from a hidden iframe, which
+  // never emits will-navigate.
+  contents.on('will-frame-navigate', (details) => {
+    if (!isLaunchableExternalProtocol(details.url)) return;
+    details.preventDefault();
+    forwardExternalLaunch(details.url);
   });
   contents.on('will-redirect', (event, url) => {
-    if (!isSafeWebUrl(url) && url !== 'about:blank') event.preventDefault();
+    if (isLaunchableExternalProtocol(url)) { event.preventDefault(); forwardExternalLaunch(url); return; }
+    if (!isAllowedTabNavigation(tab, url)) event.preventDefault();
+  });
+  // Safety net: did-start-navigation fires for every frame, even when a
+  // prevented navigation reports through no other handler.
+  contents.on('did-start-navigation', (details) => {
+    if (details.isMainFrame && !details.isSameDocument) resetPageRequestStats(getHttpOrigin(details.url));
+    if (isLaunchableExternalProtocol(details.url)) forwardExternalLaunch(details.url);
+  });
+  // Chromium can also report a launch scheme as an unknown URL instead of
+  // emitting the navigation events; ERR_UNKNOWN_URL_SCHEME is -302.
+  contents.on('did-fail-load', (_event, errorCode, _errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode !== -302) return;
+    if (isLaunchableExternalProtocol(validatedURL)) forwardExternalLaunch(validatedURL);
   });
   contents.on('did-start-loading', () => updateTab(tab, { loading: true }));
   contents.on('did-stop-loading', () => updateTab(tab, { loading: false }));
@@ -658,10 +1131,23 @@ function createPageView(tab: Tab): WebContentsView | null {
   contents.on('media-paused', () => updateTab(tab, { audible: false }));
   contents.on('did-navigate', (_event, url) => {
     denyPendingPermissions(pendingPermissionRequests.cancelForTab(tab.id));
+    // Per-page counters restart with every new document.
     updateTab(tab, { url, title: contents.getTitle() || url, loading: false });
     addHistory(tab);
     persistSession();
+    if (database.settings.adBlockEnabled) startAdBlocker();
   });
+  const injectStoreInstallButton = () => {
+    const extensionId = chromeWebStorePageExtensionId(contents.getURL());
+    if (!extensionId || contents.isDestroyed()) return;
+    void import('./crx-store-bridge').then(({ buildChromeWebStoreInstallBridge }) =>
+      contents.executeJavaScript(buildChromeWebStoreInstallBridge(extensionId))
+    ).catch((error: unknown) => {
+      console.warn('[Umbrella] Could not enable Chrome Web Store installation from this page:', error);
+    });
+  };
+  contents.on('did-finish-load', injectStoreInstallButton);
+  contents.on('did-navigate-in-page', injectStoreInstallButton);
   contents.on('did-navigate-in-page', (_event, url, isMainFrame) => {
     if (isMainFrame) {
       updateTab(tab, { url });
@@ -670,23 +1156,20 @@ function createPageView(tab: Tab): WebContentsView | null {
 
   });
   contents.on('render-process-gone', () => updateTab(tab, { loading: false }));
-  contents.on('before-input-event', (event, input) => {
-    if (input.type !== 'keyDown' || !input.control) return;
-    const key = input.key.toLowerCase();
-    if (key === 'l') { event.preventDefault(); mainWindow?.webContents.send('ui:focus-address'); }
-    else if (key === 't' && input.shift) { event.preventDefault(); const previous = recentlyClosed.shift(); if (previous) createTab(previous.url); }
-    else if (key === 't') { event.preventDefault(); createTab(); }
-    else if (key === 'w') { event.preventDefault(); closeTab(tab.id); }
-    else if (key === 'r') { event.preventDefault(); contents.reload(); }
-    else if (key === 'f') { event.preventDefault(); mainWindow?.webContents.send('ui:find'); }
-    else if (key === 'tab') { event.preventDefault(); const index = tabs.findIndex((item) => item.id === activeTabId); switchTab(tabs[(index + 1) % tabs.length]?.id ?? activeTabId); }
-  });
+  contents.on('before-input-event', handleBrowserShortcut);
   void ses;
   return view;
 }
 
 function saveContextUrlAs(contents: Electron.WebContents, url: string, title: string) {
-  const filename = new URL(url).pathname.split('/').pop() || 'download';
+  const encodedFilename = new URL(url).pathname.split('/').pop() || 'download';
+  let filename = encodedFilename;
+  try {
+    filename = decodeURIComponent(encodedFilename);
+  } catch {
+    // Keep the encoded name when the URL contains malformed escapes.
+  }
+  filename = filename.replace(/[<>:"/\\|?*]/g, '_') || 'download';
   const options = { title, defaultPath: filename };
   const saveChoice = mainWindow && !mainWindow.isDestroyed()
     ? dialog.showSaveDialog(mainWindow, options)
@@ -734,15 +1217,25 @@ function loadTab(tab: Tab) {
   });
 }
 
-function createTab(url?: string, incognito = false, loadImmediately = true) {
+function createTab(
+  url?: string,
+  incognito?: boolean,
+  loadImmediately = true,
+  associatedHtmlFile: string | null = null,
+  title = url ?? 'Nuova scheda'
+) {
   const previous = activeTab();
+  const isIncognito = incognito ?? previous?.incognito ?? false;
   if (previous) previous.inactiveSince = Date.now();
   const tab: Tab = {
-    id: randomUUID(), title: url ? url : 'Nuova scheda', url: url ?? '',
-    loading: false, audible: false, incognito, faviconUrl: null, suspended: false, inactiveSince: null, view: null
+    id: randomUUID(), title, url: url ?? '',
+    loading: false, audible: false, incognito: isIncognito, faviconUrl: null, suspended: false, inactiveSince: null,
+    associatedHtmlFile, view: null
   };
   tabs.push(tab);
   activeTabId = tab.id;
+  if (tab.incognito) lastIncognitoTabId = tab.id;
+  else lastNormalTabId = tab.id;
   if (url && loadImmediately) loadTab(tab);
   applyContentViewVisibility();
   emitState();
@@ -753,22 +1246,41 @@ function createTab(url?: string, incognito = false, loadImmediately = true) {
 function switchTab(id: string) {
   const tab = tabs.find((item) => item.id === id);
   if (!tab) return;
+  if (htmlFullscreenTabId && htmlFullscreenTabId !== id) setHtmlFullscreen(null);
   const previous = activeTab();
   if (previous && previous.id !== id) previous.inactiveSince = Date.now();
   activeTabId = id;
+  if (tab.incognito) lastIncognitoTabId = id;
+  else lastNormalTabId = id;
   tab.inactiveSince = null;
   loadTab(tab);
   applyContentViewVisibility();
   emitState();
 }
 
+function toggleIncognitoMode() {
+  const current = activeTab();
+  const targetMode = !current?.incognito;
+  const preferredId = targetMode ? lastIncognitoTabId : lastNormalTabId;
+  const targetId = preferredWorkspaceTabId(tabs, targetMode, preferredId);
+  if (targetId) {
+    switchTab(targetId);
+    return targetId;
+  }
+  return createTab(undefined, targetMode);
+}
+
 function closeTab(id: string) {
   const index = tabs.findIndex((tab) => tab.id === id);
   if (index < 0) return;
   const [tab] = tabs.splice(index, 1);
+  if (htmlFullscreenTabId === id) setHtmlFullscreen(null);
   denyPendingPermissions(pendingPermissionRequests.cancelForTab(id));
   const wasActive = activeTabId === id;
-  if (!tab.incognito && tab.url) recentlyClosed.unshift({ url: tab.url, title: tab.title });
+  if (!tab.incognito && tab.url) {
+    recentlyClosed.unshift({ url: tab.url, title: tab.title });
+    recentlyClosed.length = Math.min(recentlyClosed.length, MAX_RECENTLY_CLOSED_TABS);
+  }
   if (tab.view) {
     // Detach and hide the native view before destroying its WebContents. This avoids
     // stale native surfaces covering the renderer after a tab is removed.
@@ -779,13 +1291,18 @@ function closeTab(id: string) {
     tab.view = null;
     if (closingContents && !closingContents.isDestroyed()) closingContents.close({ waitForBeforeUnload: false });
   }
-  if (wasActive) {
-    const next = tabs[Math.min(index, tabs.length - 1)];
-    activeTabId = next?.id ?? '';
-    if (next) {
-      next.inactiveSince = null;
-      loadTab(next);
+  if (tab.incognito) {
+    for (const [downloadId, entry] of downloads) {
+      if (entry.record.privateTabId === tab.id) downloads.delete(downloadId);
     }
+    requestPrivateSessionCleanup(`umbrella-private-${tab.id}`);
+  }
+  if (wasActive) {
+    const sameWorkspaceId = preferredWorkspaceTabId(tabs, tab.incognito, tab.incognito ? lastIncognitoTabId : lastNormalTabId);
+    const fallbackWorkspaceId = preferredWorkspaceTabId(tabs, !tab.incognito, !tab.incognito ? lastIncognitoTabId : lastNormalTabId);
+    const nextId = sameWorkspaceId || fallbackWorkspaceId;
+    activeTabId = nextId;
+    if (nextId) switchTab(nextId);
   }
   if (!tabs.length) {
     createTab();
@@ -799,6 +1316,7 @@ function closeTab(id: string) {
 function suspendTab(tab: Tab) {
   const view = tab.view;
   if (!view) return;
+  if (htmlFullscreenTabId === tab.id) setHtmlFullscreen(null);
   const contents = tabWebContents(tab);
   denyPendingPermissions(pendingPermissionRequests.cancelForTab(tab.id));
   try { view.setVisible(false); } catch { /* view is already destroyed */ }
@@ -812,7 +1330,10 @@ function suspendTab(tab: Tab) {
 }
 
 function suspendInactiveTabs() {
-  const minutes = database.settings.tabSuspendAfterMinutes;
+  const minutes = effectiveTabSuspendMinutes(
+    database.settings.tabSuspendAfterMinutes,
+    database.settings.performanceModeEnabled
+  );
   if (!minutes) return;
   const now = Date.now();
   for (const tab of tabs) {
@@ -821,6 +1342,18 @@ function suspendInactiveTabs() {
     if (!contents || contents.isCurrentlyAudible()) continue;
     suspendTab(tab);
   }
+}
+
+function suspendTabsUnderMemoryPressure() {
+  const now = Date.now();
+  if (now - lastMemorySuspensionAt < 120_000) return;
+  let memory: Electron.SystemMemoryInfo;
+  try { memory = process.getSystemMemoryInfo(); } catch { return; }
+  if (!memory.total || memory.free / memory.total > 0.08) return;
+  const candidates = tabsToSuspendForMemory(tabs.filter((tab) => !!tab.view), activeTabId, 2);
+  if (!candidates.length) return;
+  lastMemorySuspensionAt = now;
+  for (const tab of candidates) suspendTab(tab);
 }
 
 function navigate(input: string, tabId?: string) {
@@ -855,6 +1388,32 @@ function navigate(input: string, tabId?: string) {
   persistSession();
 }
 
+function openExternalWebUrl(url: string) {
+  if (!isSafeWebUrl(url)) return;
+  const current = activeTab();
+  if (current && !current.incognito && !current.url) {
+    navigate(url, current.id);
+    return;
+  }
+  createTab(url, false);
+}
+
+function openAssociatedHtmlFile(url: string) {
+  const current = activeTab();
+  if (current && !current.incognito && !current.url) {
+    current.associatedHtmlFile = url;
+    current.url = url;
+    current.title = url;
+    current.loading = true;
+    loadTab(current);
+    applyContentViewVisibility();
+    emitState();
+    persistSession();
+    return;
+  }
+  createTab(url, false, true, url);
+}
+
 function createWindow() {
   isMainWindowClosing = false;
   mainWindow = new BrowserWindow({
@@ -876,12 +1435,41 @@ function createWindow() {
     }
   });
 
-  mainWindow.setMenuBarVisibility(false);
-  mainWindow.removeMenu();
-  mainWindow.once('ready-to-show', () => mainWindow?.show());
+  const window = mainWindow;
+  window.setMenuBarVisibility(false);
+  window.removeMenu();
+  window.webContents.on('before-input-event', handleBrowserShortcut);
+  window.webContents.once('did-finish-load', () => logStartupTiming('renderer loaded'));
+  window.once('ready-to-show', () => {
+    logStartupTiming('window ready to show');
+    window.show();
+    const deferredStartupTimer = setTimeout(() => {
+      void getUpdateController().then((controller) => controller.check()).catch((error: unknown) => {
+        console.error('[Umbrella] Could not initialize the updater:', error);
+      });
+      syncDiscordPresence(database.settings);
+    }, 250);
+    deferredStartupTimer.unref?.();
+    window.once('closed', () => clearTimeout(deferredStartupTimer));
+    if (database.settings.adBlockEnabled && !adBlockerStarted) {
+      adBlockerStartupTimer = setTimeout(startAdBlocker, 6000);
+      adBlockerStartupTimer.unref?.();
+    }
+    const warning = getDatabaseLoadWarning();
+    if (warning) {
+      void dialog.showMessageBox(window, {
+        type: 'warning',
+        title: 'Problema con i dati locali',
+        message: warning,
+        buttons: ['OK']
+      });
+    }
+  });
   mainWindow.on('resize', applyContentViewVisibility);
   mainWindow.on('maximize', applyContentViewVisibility);
   mainWindow.on('unmaximize', applyContentViewVisibility);
+  mainWindow.on('enter-full-screen', applyContentViewVisibility);
+  mainWindow.on('leave-full-screen', applyContentViewVisibility);
   mainWindow.on('close', () => {
     isMainWindowClosing = true;
     persistSession();
@@ -894,15 +1482,20 @@ function createWindow() {
 
   if (process.env.ELECTRON_RENDERER_URL) void mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL);
   else void mainWindow.loadFile(join(__dirname, '../renderer/index.html'));
+  logStartupTiming('browser window created');
 
   if (!tabs.length) {
     const saved = database.settings.restoreSession ? database.lastSession.filter((tab) => isSafeWebUrl(tab.url)) : [];
+    const launchUrl = process.argv.find(isSafeWebUrl);
+    const launchHtml = findAssociatedHtmlFileUrl(process.argv);
     if (saved.length) {
-      saved.forEach((tab, index) => createTab(tab.url, false, index === saved.length - 1));
-      const launchUrl = process.argv.find(isSafeWebUrl);
-      if (launchUrl) createTab(launchUrl);
+      saved.forEach((tab, index) => createTab(tab.url, false, index === saved.length - 1, null, tab.title));
+      if (launchUrl) openExternalWebUrl(launchUrl);
+      else if (launchHtml) openAssociatedHtmlFile(launchHtml);
     } else {
-      createTab(process.argv.find(isSafeWebUrl));
+      if (launchUrl) createTab(launchUrl, false);
+      else if (launchHtml) openAssociatedHtmlFile(launchHtml);
+      else createTab();
     }
   } else {
     const current = activeTab();
@@ -916,7 +1509,97 @@ function currentTabView() {
   return tab ? tabWebContents(tab) : null;
 }
 
-ipcMain.handle('browser:get-state', () => getBrowserState());
+ipcMain.handle('browser:get-state', async () => {
+  await startupStatePromise;
+  return getBrowserState(true);
+});
+
+function isVpnPopupSender(sender: WebContents) {
+  return toolbarPopupKind === 'vpn' && toolbarPopupWindow && !toolbarPopupWindow.isDestroyed()
+    && sender === toolbarPopupWindow.webContents;
+}
+
+ipcMain.handle('vpn:get-state', (event) => {
+  if (!isVpnPopupSender(event.sender)) return null;
+  return getVpnManager().getStatus();
+});
+
+ipcMain.handle('vpn:import-profile', async (event) => {
+  if (!isVpnPopupSender(event.sender) || !mainWindow || mainWindow.isDestroyed()) {
+    return { ok: false, message: 'Azione non autorizzata.' };
+  }
+  const popup = toolbarPopupWindow;
+  keepVpnPopupOpenDuringNativeDialog = true;
+  try {
+    const selected = await dialog.showOpenDialog(mainWindow, {
+      title: 'Importa configurazione WireGuard',
+      properties: ['openFile'],
+      filters: [{ name: 'Configurazione WireGuard', extensions: ['conf'] }]
+    });
+    if (selected.canceled || !selected.filePaths[0]) return { ok: false, message: 'Importazione annullata.' };
+    const profile = await getVpnManager().importProfile(selected.filePaths[0]);
+    return { ok: true, message: `Profilo "${profile.name}" importato.`, profile };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Impossibile importare il profilo.';
+    return { ok: false, message };
+  } finally {
+    keepVpnPopupOpenDuringNativeDialog = false;
+    if (popup && !popup.isDestroyed() && toolbarPopupWindow === popup) { popup.show(); popup.focus(); }
+  }
+});
+
+ipcMain.handle('vpn:connect', async (event, profileId: string) => {
+  if (!isVpnPopupSender(event.sender) || typeof profileId !== 'string' || !mainWindow || mainWindow.isDestroyed()) {
+    return { ok: false, message: 'Azione non autorizzata.' };
+  }
+  const popup = toolbarPopupWindow;
+  keepVpnPopupOpenDuringNativeDialog = true;
+  try {
+    const confirmation = await dialog.showMessageBox(mainWindow, {
+      type: 'warning',
+      title: 'Connessione VPN di sistema',
+      message: 'Umbrella userà WireGuard per instradare il traffico di rete di Windows.',
+      detail: 'La connessione protegge il traffico instradato dal profilo, non soltanto Umbrella. Windows potrebbe chiedere l’autorizzazione amministratore. Il file WireGuard contiene una chiave privata e resta salvato localmente sul dispositivo. Umbrella non offre un Kill Switch dedicato.',
+      buttons: ['Continua', 'Annulla'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true
+    });
+    if (confirmation.response !== 0) return { ok: false, message: 'Connessione annullata.' };
+    return await getVpnManager().connect(profileId);
+  } finally {
+    keepVpnPopupOpenDuringNativeDialog = false;
+    if (popup && !popup.isDestroyed() && toolbarPopupWindow === popup) { popup.show(); popup.focus(); }
+  }
+});
+
+ipcMain.handle('vpn:disconnect', async (event) => {
+  if (!isVpnPopupSender(event.sender)) return { ok: false, message: 'Azione non autorizzata.' };
+  const popup = toolbarPopupWindow;
+  keepVpnPopupOpenDuringNativeDialog = true;
+  try { return await getVpnManager().disconnect(); }
+  finally {
+    keepVpnPopupOpenDuringNativeDialog = false;
+    if (popup && !popup.isDestroyed() && toolbarPopupWindow === popup) { popup.show(); popup.focus(); }
+  }
+});
+
+ipcMain.handle('vpn:remove-profile', (event, profileId: string) => {
+  if (!isVpnPopupSender(event.sender) || typeof profileId !== 'string') {
+    return { ok: false, message: 'Azione non autorizzata.' };
+  }
+  return getVpnManager().removeProfile(profileId);
+});
+
+ipcMain.handle('vpn:open-provider', async (event, target: 'wireguard' | 'proton') => {
+  if (!isVpnPopupSender(event.sender)) return false;
+  const targetUrl = target === 'wireguard'
+    ? 'https://www.wireguard.com/install/'
+    : target === 'proton' ? 'https://protonvpn.com/free-vpn' : null;
+  if (!targetUrl) return false;
+  try { await shell.openExternal(targetUrl); return true; }
+  catch { return false; }
+});
 ipcMain.handle('toolbar-popup:open', async (
   event,
   payload: { kind?: ToolbarPopupKind; bounds?: { right?: number; bottom?: number } }
@@ -925,7 +1608,7 @@ ipcMain.handle('toolbar-popup:open', async (
   const { right, bottom } = payload?.bounds ?? {};
   if (
     event.sender !== mainWindow?.webContents ||
-    (kind !== 'downloads' && kind !== 'adblock') ||
+    (kind !== 'downloads' && kind !== 'adblock' && kind !== 'vpn' && kind !== 'menu') ||
     typeof right !== 'number' || !Number.isFinite(right) ||
     typeof bottom !== 'number' || !Number.isFinite(bottom) ||
     !mainWindow || mainWindow.isDestroyed()
@@ -941,8 +1624,8 @@ ipcMain.handle('toolbar-popup:open', async (
 
   const parentBounds = mainWindow.getBounds();
   const workArea = screen.getDisplayMatching(mainWindow.getBounds()).workArea;
-  const width = Math.min(kind === 'downloads' ? 360 : 300, workArea.width);
-  const height = Math.min(kind === 'downloads' ? 340 : 280, workArea.height);
+  const width = Math.min(kind === 'downloads' ? 384 : kind === 'vpn' ? 376 : kind === 'menu' ? 340 : 324, workArea.width);
+  const height = Math.min(kind === 'downloads' ? 408 : kind === 'vpn' ? 650 : kind === 'menu' ? 520 : 432, workArea.height);
   const requestedX = parentBounds.x + right - width;
   const requestedY = parentBounds.y + bottom + 8;
   const x = Math.round(Math.max(workArea.x, Math.min(requestedX, workArea.x + workArea.width - width)));
@@ -975,7 +1658,9 @@ ipcMain.handle('toolbar-popup:open', async (
       toolbarPopupKind = null;
     }
   });
-  popup.on('blur', () => popup.close());
+  popup.on('blur', () => {
+    if (!(kind === 'vpn' && keepVpnPopupOpenDuringNativeDialog)) popup.close();
+  });
 
   try {
     if (process.env.ELECTRON_RENDERER_URL) {
@@ -990,7 +1675,15 @@ ipcMain.handle('toolbar-popup:open', async (
     }
     if (!popup.isDestroyed()) {
       popup.setPosition(x, y);
-      popup.show();
+      if (kind !== 'menu') {
+        // The renderer measures its own content and asks for the matching height,
+        // so the panel only takes the space it needs. This fallback keeps it
+        // visible even if that message never arrives.
+        const showFallback = setTimeout(() => {
+          if (!popup.isDestroyed() && !popup.isVisible()) popup.show();
+        }, 500);
+        popup.once('closed', () => clearTimeout(showFallback));
+      }
     }
     return true;
   } catch (error) {
@@ -1002,6 +1695,71 @@ ipcMain.handle('toolbar-popup:open', async (
 ipcMain.handle('toolbar-popup:close', (event) => {
   if (event.sender !== toolbarPopupWindow?.webContents || !toolbarPopupWindow || toolbarPopupWindow.isDestroyed()) return false;
   toolbarPopupWindow.close();
+  return true;
+});
+ipcMain.handle('toolbar-popup:resize', (event, height: number) => {
+  if (event.sender !== toolbarPopupWindow?.webContents || !toolbarPopupWindow || toolbarPopupWindow.isDestroyed()) return false;
+  if (typeof height !== 'number' || !Number.isFinite(height)) return false;
+  const maxHeight = toolbarPopupKind === 'vpn' ? 650 : toolbarPopupKind === 'downloads' || toolbarPopupKind === 'menu' ? 520 : 470;
+  const bounds = toolbarPopupWindow.getBounds();
+  const workArea = screen.getDisplayMatching(bounds).workArea;
+  const nextHeight = Math.round(Math.min(Math.max(height, 140), Math.min(maxHeight, workArea.height - 24)));
+  const y = Math.round(Math.max(workArea.y, Math.min(bounds.y, workArea.y + workArea.height - nextHeight)));
+  if (nextHeight !== bounds.height || y !== bounds.y) {
+    toolbarPopupWindow.setBounds({ x: bounds.x, y, width: bounds.width, height: nextHeight });
+  }
+  if (!toolbarPopupWindow.isVisible()) toolbarPopupWindow.show();
+  return true;
+});
+ipcMain.handle('toolbar-popup:action', (event, action: unknown) => {
+  const popup = toolbarPopupWindow;
+  if (
+    !popup ||
+    popup.isDestroyed() ||
+    event.sender !== popup.webContents ||
+    toolbarPopupKind !== 'menu' ||
+    typeof action !== 'string' ||
+    !mainWindow || mainWindow.isDestroyed()
+  ) return false;
+
+  switch (action) {
+    case 'new-tab':
+      createTab();
+      mainWindow.webContents.send('ui:open-panel', 'home');
+      break;
+    case 'new-private-tab':
+      createTab(undefined, true);
+      mainWindow.webContents.send('ui:open-panel', 'home');
+      break;
+    case 'restore-tab': {
+      const previous = recentlyClosed.shift();
+      if (!previous) return false;
+      createTab(previous.url, false, true, null, previous.title);
+      mainWindow.webContents.send('ui:open-panel', 'home');
+      break;
+    }
+    case 'find':
+      mainWindow.webContents.send('ui:open-panel', 'home');
+      mainWindow.webContents.send('ui:find');
+      break;
+    case 'print':
+      if (!printCurrentPage()) return false;
+      break;
+    case 'history':
+    case 'downloads':
+    case 'bookmarks':
+    case 'extensions':
+    case 'appearance':
+    case 'settings':
+      mainWindow.webContents.send('ui:open-panel', action);
+      break;
+    default:
+      return false;
+  }
+
+  if (!popup.isDestroyed()) popup.close();
+  mainWindow.show();
+  mainWindow.focus();
   return true;
 });
 ipcMain.handle('downloads:open-history', (event) => {
@@ -1061,23 +1819,28 @@ ipcMain.handle('browser:navigate', (_event, payload: { input: string; tabId?: st
   return true;
 });
 ipcMain.handle('tabs:new', (_event, payload?: { url?: string; incognito?: boolean }) => {
-  if (payload?.url && !isSafeWebUrl(resolveNavigation(payload.url))) return null;
-  return createTab(payload?.url, !!payload?.incognito);
+  if (payload?.url && !isSafeWebUrl(payload.url)) return null;
+  return createTab(payload?.url, payload?.incognito);
 });
+ipcMain.handle('tabs:toggle-incognito', () => toggleIncognitoMode());
 ipcMain.handle('tabs:switch', (_event, id: string) => switchTab(id));
 ipcMain.handle('tabs:close', (_event, id: string) => closeTab(id));
 ipcMain.handle('tabs:context-menu', (_event, payload: { id: string; x: number; y: number }) => {
   if (!mainWindow || !payload || typeof payload.id !== 'string' || !tabs.some((tab) => tab.id === payload.id)) return false;
   const id = payload.id;
+  const tab = tabs.find((item) => item.id === id);
+  if (!tab) return false;
+  const workspaceTabs = tabsForWorkspace(tabs, tab.incognito);
+  const isActiveTab = activeTabId === id;
   const menu = Menu.buildFromTemplate([
-    { label: 'Nuova scheda', click: () => createTab() },
+    { label: 'Nuova scheda', click: () => createTab(undefined, tab.incognito) },
     { label: 'Nuova scheda in incognito', click: () => createTab(undefined, true) },
     { type: 'separator' },
-    { label: 'Duplica scheda', click: () => { const tab = tabs.find((item) => item.id === id); if (tab) tab.url ? createTab(tab.url, tab.incognito) : createTab(undefined, tab.incognito); } },
-    { label: 'Chiudi scheda', click: () => closeTab(id) },
-    { label: 'Chiudi le altre schede', enabled: tabs.length > 1, click: () => { for (const otherId of tabs.filter((tab) => tab.id !== id).map((tab) => tab.id)) closeTab(otherId); switchTab(id); } },
+    { label: 'Duplica scheda', click: () => tab.url ? createTab(tab.url, tab.incognito) : createTab(undefined, tab.incognito) },
+    { label: 'Chiudi scheda', enabled: isActiveTab, click: () => { if (isActiveTab) closeTab(id); } },
+    { label: 'Chiudi le altre schede', enabled: isActiveTab && workspaceTabs.length > 1, click: () => { if (!isActiveTab) return; for (const otherId of workspaceTabs.filter((item) => item.id !== id).map((item) => item.id)) closeTab(otherId); switchTab(id); } },
     { type: 'separator' },
-    { label: 'Ripristina scheda chiusa', enabled: recentlyClosed.length > 0, click: () => { const previous = recentlyClosed.shift(); if (previous) createTab(previous.url); } }
+    { label: 'Ripristina scheda chiusa', enabled: recentlyClosed.length > 0, click: () => { const previous = recentlyClosed.shift(); if (previous) createTab(previous.url, false); } }
   ]);
   menu.popup({ window: mainWindow, x: Math.max(0, Math.floor(payload.x)), y: Math.max(0, Math.floor(payload.y)) });
   return true;
@@ -1089,17 +1852,23 @@ ipcMain.handle('tabs:duplicate', (_event, id: string) => {
 });
 ipcMain.handle('tabs:restore', () => {
   const previous = recentlyClosed.shift();
-  return previous ? createTab(previous.url) : null;
+  return previous ? createTab(previous.url, false) : null;
 });
 ipcMain.handle('tabs:move', (_event, payload: { id: string; targetIndex: number }) => {
   const from = tabs.findIndex((tab) => tab.id === payload?.id);
   if (from < 0 || !Number.isInteger(payload.targetIndex)) return;
   const [tab] = tabs.splice(from, 1);
-  tabs.splice(Math.max(0, Math.min(payload.targetIndex, tabs.length)), 0, tab);
+  const workspaceTabs = tabsForWorkspace(tabs, tab.incognito);
+  const targetIndex = Math.max(0, Math.min(payload.targetIndex, workspaceTabs.length));
+  const targetTab = workspaceTabs[targetIndex];
+  const insertionIndex = targetTab
+    ? tabs.findIndex((item) => item.id === targetTab.id)
+    : tabs.reduce((lastIndex, item, index) => item.incognito === tab.incognito ? index + 1 : lastIndex, 0);
+  tabs.splice(insertionIndex, 0, tab);
   emitState();
 });
-ipcMain.handle('browser:back', () => { const view = currentTabView(); if (view?.canGoBack()) view.goBack(); });
-ipcMain.handle('browser:forward', () => { const view = currentTabView(); if (view?.canGoForward()) view.goForward(); });
+ipcMain.handle('browser:back', () => { const history = currentTabView()?.navigationHistory; if (history?.canGoBack()) history.goBack(); });
+ipcMain.handle('browser:forward', () => { const history = currentTabView()?.navigationHistory; if (history?.canGoForward()) history.goForward(); });
 ipcMain.handle('browser:reload', () => currentTabView()?.reload());
 ipcMain.handle('browser:stop', () => currentTabView()?.stop());
 ipcMain.handle('browser:find', (_event, query: string) => {
@@ -1132,19 +1901,59 @@ ipcMain.handle('bookmarks:update', (_event, payload: { id: string; title: string
   if (bookmark) { bookmark.title = String(payload.title).slice(0, 160); bookmark.url = payload.url; saveDatabase(); emitState(); }
   return !!bookmark;
 });
-ipcMain.handle('history:remove', (_event, id: string) => {
-  database.history = database.history.filter((visit) => visit.id !== id); saveDatabase(); emitState();
+ipcMain.handle('start-page-shortcuts:add', (_event, payload: { title: string; url: string }) => {
+  if (!payload || typeof payload.title !== 'string' || typeof payload.url !== 'string') {
+    return { ok: false, reason: 'invalid' as const };
+  }
+  const validation = validateStartPageShortcutUrl(database.startPageShortcuts, payload.url);
+  if (!validation.ok) return validation;
+  database.startPageShortcuts.push({
+    id: randomUUID(),
+    title: payload.title.trim().slice(0, 160) || validation.url,
+    url: validation.url
+  });
+  saveDatabase();
+  emitState();
+  return { ok: true as const };
 });
-ipcMain.handle('history:clear', () => { database.history = []; saveDatabase(); emitState(); });
+ipcMain.handle('start-page-shortcuts:update', (_event, payload: { id: string; title: string; url: string }) => {
+  if (!payload || typeof payload.id !== 'string' || typeof payload.title !== 'string' || typeof payload.url !== 'string') {
+    return { ok: false, reason: 'invalid' as const };
+  }
+  const shortcut = database.startPageShortcuts.find((item) => item.id === payload.id);
+  if (!shortcut) return { ok: false, reason: 'missing' as const };
+  const validation = validateStartPageShortcutUrl(database.startPageShortcuts, payload.url, shortcut.id);
+  if (!validation.ok) return validation;
+  shortcut.title = payload.title.trim().slice(0, 160) || validation.url;
+  shortcut.url = validation.url;
+  saveDatabase();
+  emitState();
+  return { ok: true as const };
+});
+ipcMain.handle('start-page-shortcuts:remove', (_event, id: string) => {
+  if (typeof id !== 'string') return false;
+  const updated = database.startPageShortcuts.filter((shortcut) => shortcut.id !== id);
+  if (updated.length === database.startPageShortcuts.length) return false;
+  database.startPageShortcuts = updated;
+  saveDatabase();
+  emitState();
+  return true;
+});
+ipcMain.handle('history:remove', (_event, id: string) => {
+  database.history = database.history.filter((visit) => visit.id !== id); touchHistory(); saveDatabase(); emitState();
+});
+ipcMain.handle('history:search', (_event, query: string) =>
+  searchHistory(database.history, typeof query === 'string' ? query.slice(0, 300) : ''));
+ipcMain.handle('history:clear', () => { database.history = []; touchHistory(); saveDatabase(); emitState(); });
 
 ipcMain.handle('downloads:action', (_event, payload: { id: string; action: string }) => {
   const entry = downloads.get(payload?.id);
   if (!entry) return false;
   const { item, record } = entry;
   switch (payload.action) {
-    case 'pause': if (!item.isPaused()) item.pause(); break;
-    case 'resume': if (item.isPaused() && item.canResume()) item.resume(); break;
-    case 'cancel': item.cancel(); break;
+    case 'pause': if (!item) return false; if (!item.isPaused()) item.pause(); break;
+    case 'resume': if (!item) return false; if (item.isPaused() && item.canResume()) item.resume(); break;
+    case 'cancel': if (!item) return false; item.cancel(); break;
     case 'open': if (record.savePath) void shell.openPath(record.savePath); break;
     case 'show': if (record.savePath) shell.showItemInFolder(record.savePath); break;
     default: return false;
@@ -1154,12 +1963,14 @@ ipcMain.handle('downloads:action', (_event, payload: { id: string; action: strin
 
 ipcMain.handle('settings:update', async (_event, patch: Partial<AppSettings>) => {
   const allowed: Partial<AppSettings> = {};
+  if (isLanguageCode(patch.language)) allowed.language = patch.language;
   if (patch.theme === 'dark' || patch.theme === 'light' || patch.theme === 'system') allowed.theme = patch.theme;
   if (typeof patch.accent === 'string' && /^#[0-9a-f]{6}$/i.test(patch.accent)) allowed.accent = patch.accent;
   if (typeof patch.restoreSession === 'boolean') allowed.restoreSession = patch.restoreSession;
   if (typeof patch.askDownloadLocation === 'boolean') allowed.askDownloadLocation = patch.askDownloadLocation;
   if (typeof patch.downloadNotifications === 'boolean') allowed.downloadNotifications = patch.downloadNotifications;
   if (typeof patch.adBlockEnabled === 'boolean') allowed.adBlockEnabled = patch.adBlockEnabled;
+  if (typeof patch.authPopupsEnabled === 'boolean') allowed.authPopupsEnabled = patch.authPopupsEnabled;
   if (typeof patch.onboardingCompleted === 'boolean') allowed.onboardingCompleted = patch.onboardingCompleted;
   if (typeof patch.discordClientId === 'string') {
     const clientId = patch.discordClientId.trim();
@@ -1175,6 +1986,9 @@ ipcMain.handle('settings:update', async (_event, patch: Partial<AppSettings>) =>
   if (typeof patch.startPageClockVisible === 'boolean') allowed.startPageClockVisible = patch.startPageClockVisible;
   if (typeof patch.startPageClockPosition === 'string') {
     allowed.startPageClockPosition = sanitizeStartPageClockPosition(patch.startPageClockPosition, database.settings.startPageClockPosition);
+  }
+  if (typeof patch.startPageSearchIcon === 'string') {
+    allowed.startPageSearchIcon = sanitizeStartPageSearchIcon(patch.startPageSearchIcon, database.settings.startPageSearchIcon);
   }
   if (typeof patch.startPageClockColor === 'string') {
     allowed.startPageClockColor = sanitizeHexColor(patch.startPageClockColor, database.settings.startPageClockColor);
@@ -1199,10 +2013,158 @@ ipcMain.handle('settings:update', async (_event, patch: Partial<AppSettings>) =>
   if (typeof patch.theme === 'string') nativeTheme.themeSource = database.settings.theme;
   saveDatabase();
   if (typeof patch.adBlockEnabled === 'boolean') await syncAdBlocker();
-  discordPresence.sync(database.settings);
+  if (typeof patch.performanceModeEnabled === 'boolean') suspendInactiveTabs();
+  syncDiscordPresence(database.settings);
   emitState();
   return database.settings;
 });
+ipcMain.handle('tabs:memory', () => {
+  const metrics = app.getAppMetrics();
+  const rows = tabs.map((tab) => {
+    const contents = tabWebContents(tab);
+    const pid = contents && !contents.isDestroyed() ? contents.getOSProcessId() : 0;
+    const metric = pid ? metrics.find((entry) => entry.pid === pid) : undefined;
+    return {
+      id: tab.id,
+      title: tab.title || tab.url || 'Nuova scheda',
+      incognito: tab.incognito,
+      suspended: tab.suspended,
+      memoryMb: metric ? Math.round((metric.memory?.workingSetSize ?? 0) / 1024) : 0
+    };
+  }).sort((a, b) => b.memoryMb - a.memoryMb);
+  return { totalMb: rows.reduce((sum, row) => sum + row.memoryMb, 0), tabs: rows };
+});
+
+const vpnProfilesDirectory = () => join(getDataDirectory(), 'vpn', 'profiles');
+
+ipcMain.handle('backup:export', async (event) => {
+  if (event.sender !== mainWindow?.webContents || !mainWindow || mainWindow.isDestroyed()) {
+    return { ok: false, message: 'Operazione non autorizzata.' };
+  }
+  if (!safeStorage.isEncryptionAvailable()) {
+    return { ok: false, message: 'La crittografia di Windows non è disponibile: impossibile creare un backup cifrato.' };
+  }
+  const vpnProfiles: { name: string; config: string; meta: Record<string, unknown> }[] = [];
+  try {
+    const directory = vpnProfilesDirectory();
+    for (const entry of readdirSync(directory)) {
+      if (!entry.toLowerCase().endsWith('.conf')) continue;
+      try {
+        const config = readFileSync(join(directory, entry), 'utf8');
+        const metaPath = join(directory, `${entry.slice(0, -'.conf'.length)}.json`);
+        const meta = existsSync(metaPath)
+          ? JSON.parse(readFileSync(metaPath, 'utf8')) as Record<string, unknown>
+          : {};
+        const name = typeof meta.name === 'string' && meta.name ? meta.name : entry.slice(0, -'.conf'.length);
+        vpnProfiles.push({ name, config, meta });
+      } catch { /* una .conf illeggibile non invalida il resto del backup */ }
+    }
+  } catch { /* VPN was never configured: nothing to export */ }
+  const { createBackup, serializeBackup } = await import('./backup');
+  logStartupTiming('backup module loaded');
+  const backup = createBackup({
+    settings: database.settings as unknown as Record<string, unknown>,
+    bookmarks: database.bookmarks,
+    history: database.history,
+    startPageShortcuts: database.startPageShortcuts,
+    vpnProfiles
+  });
+  const target = await dialog.showSaveDialog(mainWindow, {
+    title: 'Esporta backup cifrato',
+    defaultPath: `umbrella-backup-${new Date().toISOString().slice(0, 10)}.json`,
+    filters: [{ name: 'Backup Umbrella', extensions: ['json'] }]
+  });
+  if (target.canceled || !target.filePath) return { ok: false, message: 'Esportazione annullata.' };
+  try {
+    writeFileSync(target.filePath, serializeBackup(backup, (plain) => safeStorage.encryptString(plain).toString('base64')));
+    return {
+      ok: true,
+      message: `Backup cifrato salvato: ${backup.bookmarks.length} preferiti, ${backup.history.length} voci di cronologia, ${backup.vpnProfiles.length} profili VPN.`
+    };
+  } catch (error) {
+    console.error('[Umbrella] Could not write the backup:', error);
+    return { ok: false, message: 'Non è stato possibile scrivere il backup.' };
+  }
+});
+
+ipcMain.handle('backup:import', async (event) => {
+  if (event.sender !== mainWindow?.webContents || !mainWindow || mainWindow.isDestroyed()) {
+    return { ok: false, message: 'Operazione non autorizzata.' };
+  }
+  if (!safeStorage.isEncryptionAvailable()) {
+    return { ok: false, message: 'La crittografia di Windows non è disponibile: impossibile leggere il backup.' };
+  }
+  const selected = await dialog.showOpenDialog(mainWindow, {
+    title: 'Importa backup cifrato',
+    properties: ['openFile'],
+    filters: [{ name: 'Backup Umbrella', extensions: ['json'] }]
+  });
+  const source = selected.filePaths[0];
+  if (selected.canceled || !source) return { ok: false, message: 'Importazione annullata.' };
+
+  const { mergeImportedSettings, parseBackup } = await import('./backup');
+  logStartupTiming('backup module loaded');
+  let backup: import('./backup').UmbrellaBackup;
+  try {
+    backup = parseBackup(readFileSync(source, 'utf8'), (payload) => safeStorage.decryptString(Buffer.from(payload, 'base64')));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Il backup non è leggibile.';
+    return { ok: false, message };
+  }
+
+  const bookmarkIds = new Set(database.bookmarks.map((item) => item.id));
+  for (const item of backup.bookmarks) {
+    const bookmark = item as Bookmark;
+    if (typeof bookmark?.id === 'string' && typeof bookmark.url === 'string' && !bookmarkIds.has(bookmark.id)) {
+      database.bookmarks.push(bookmark);
+      bookmarkIds.add(bookmark.id);
+    }
+  }
+  const historyIds = new Set(database.history.map((item) => item.id));
+  for (const item of backup.history) {
+    const visit = item as Visit;
+    if (typeof visit?.id === 'string' && typeof visit.url === 'string' && !historyIds.has(visit.id)) {
+      database.history.push(visit);
+      historyIds.add(visit.id);
+    }
+  }
+  touchHistory();
+  const shortcutIds = new Set(database.startPageShortcuts.map((item) => item.id));
+  for (const item of backup.startPageShortcuts) {
+    const shortcut = item as StartPageShortcut;
+    if (typeof shortcut?.id === 'string' && typeof shortcut.url === 'string' && !shortcutIds.has(shortcut.id)) {
+      database.startPageShortcuts.push(shortcut);
+      shortcutIds.add(shortcut.id);
+    }
+  }
+  database.settings = mergeImportedSettings(
+    database.settings as unknown as Record<string, unknown>,
+    backup.settings
+  ) as unknown as AppSettings;
+
+  let importedProfiles = 0;
+  if (backup.vpnProfiles.length) {
+    try {
+      mkdirSync(vpnProfilesDirectory(), { recursive: true });
+      for (const profile of backup.vpnProfiles) {
+        const id = randomUUID();
+        writeFileSync(join(vpnProfilesDirectory(), `${id}.conf`), profile.config, { mode: 0o600 });
+        writeFileSync(join(vpnProfilesDirectory(), `${id}.json`), JSON.stringify({ ...profile.meta, id, name: profile.name, createdAt: Date.now() }, null, 2));
+        importedProfiles += 1;
+      }
+    } catch (error) {
+      console.error('[Umbrella] Could not import VPN profiles from the backup:', error);
+    }
+  }
+
+  saveDatabase();
+  emitState();
+  return {
+    ok: true,
+    message: `Backup importato: ${backup.bookmarks.length} preferiti, ${backup.history.length} voci di cronologia, ${importedProfiles} profili VPN.`
+  };
+});
+
 function getProtocolRegistrationTarget() {
   // `electron .` in development needs the app entry path; packaged builds use
   // their own executable directly. The same tuple is used for register/check.
@@ -1361,7 +2323,11 @@ ipcMain.handle('discord:open-developer-portal', async () => {
   }
 });
 
-ipcMain.handle('browser:scan-import-sources', () => discoverBrowserProfiles());
+ipcMain.handle('browser:scan-import-sources', async () => {
+  const { discoverBrowserProfiles } = await import('./browser-import');
+  logStartupTiming('browser import module loaded');
+  return discoverBrowserProfiles();
+});
 
 ipcMain.handle('browser:choose-custom-import-source', async () => {
   const options = {
@@ -1374,10 +2340,12 @@ ipcMain.handle('browser:choose-custom-import-source', async () => {
     ? await dialog.showOpenDialog(mainWindow, options)
     : await dialog.showOpenDialog(options);
   if (selection.canceled || !selection.filePaths[0]) return null;
+  const { registerCustomBrowserProfile } = await import('./browser-import');
+  logStartupTiming('browser import module loaded');
   return registerCustomBrowserProfile(selection.filePaths[0]);
 });
 
-ipcMain.handle('browser:import-profile', (_event, payload: {
+ipcMain.handle('browser:import-profile', async (_event, payload: {
   browserId: string;
   profileId: string;
   options: { bookmarks: boolean; history: boolean };
@@ -1388,6 +2356,8 @@ ipcMain.handle('browser:import-profile', (_event, payload: {
     return { ok: false, bookmarksImported: 0, historyImported: 0, message: 'Seleziona almeno un tipo di dato da importare.', warnings: [] };
   }
   try {
+    const { importBrowserProfile } = await import('./browser-import');
+    logStartupTiming('browser import module loaded');
     const extracted = importBrowserProfile(payload.browserId, payload.profileId, payload.options);
     const existingBookmarks = new Set(database.bookmarks.map((bookmark) => bookmark.url));
     let bookmarksImported = 0;
@@ -1421,6 +2391,7 @@ ipcMain.handle('browser:import-profile', (_event, payload: {
     if (bookmarksImported || historyImported) {
       database.history.sort((a, b) => b.visitedAt - a.visitedAt);
       database.history = database.history.slice(0, 5000);
+      touchHistory();
       saveDatabase();
       emitState();
     }
@@ -1533,6 +2504,98 @@ ipcMain.handle('extensions:add', async () => {
     return { ok: false, message: error instanceof Error ? error.message : 'Installazione non riuscita.' };
   }
 });
+ipcMain.handle('extensions:install-store', async (_event, payload: { input?: string }) => {
+  const extensionId = parseChromeWebStoreExtensionId(typeof payload?.input === 'string' ? payload.input : '');
+  if (!extensionId) {
+    return { ok: false, message: 'Incolla il link di un’estensione del Chrome Web Store oppure il suo ID.' };
+  }
+  const extensionRoot = join(getDataDirectory(), 'extensions');
+  const extensionPath = join(extensionRoot, extensionId);
+  const installed = database.extensions.find((item) => item.enabled && (item.id === extensionId || item.path === extensionPath));
+  if (installed) {
+    return { ok: true, message: `${installed.name} è già installata.` };
+  }
+  const ses = session.fromPartition(DEFAULT_PARTITION, { cache: true });
+  try {
+    const [{ default: fetch }, crxModule] = await Promise.all([
+      import('cross-fetch'),
+      import('./crx')
+    ]);
+    const {
+      MAX_EXTENSION_BYTES,
+      buildCrxDownloadUrl,
+      extractZipFromCrx,
+      readZipEntries,
+      resolveExtensionDisplayName
+    } = crxModule;
+    logStartupTiming('CRX modules loaded');
+    const response = await fetch(buildCrxDownloadUrl(extensionId), {
+      headers: { 'User-Agent': `Umbrella/${app.getVersion()} Chrome/130.0.0.0` }
+    });
+    if (!response.ok) {
+      return { ok: false, message: `Il Chrome Web Store ha risposto ${response.status}. Controlla il link e riprova.` };
+    }
+    const declaredSize = Number(response.headers.get('content-length') ?? 0);
+    if (declaredSize > MAX_EXTENSION_BYTES) {
+      return { ok: false, message: 'L’estensione supera la dimensione massima consentita.' };
+    }
+    const crxBytes = Buffer.from(await response.arrayBuffer());
+    if (crxBytes.length > MAX_EXTENSION_BYTES) {
+      return { ok: false, message: 'L’estensione supera la dimensione massima consentita.' };
+    }
+    const entries = readZipEntries(extractZipFromCrx(crxBytes));
+    const manifestEntry = entries.find((entry) => entry.path === 'manifest.json');
+    if (!manifestEntry) return { ok: false, message: 'Il pacchetto scaricato non contiene manifest.json.' };
+    const manifest = JSON.parse(manifestEntry.data.toString('utf8')) as {
+      name?: unknown;
+      version?: unknown;
+      manifest_version?: unknown;
+    };
+    if (manifest.manifest_version !== 3) {
+      return { ok: false, message: 'Questa estensione usa Manifest V2, che Electron non supporta più.' };
+    }
+    if (typeof manifest.name !== 'string' || !manifest.name.trim() || typeof manifest.version !== 'string') {
+      return { ok: false, message: 'Il manifest dell’estensione non contiene nome e versione validi.' };
+    }
+    const displayName = resolveExtensionDisplayName(manifest, entries) || manifest.name;
+    const confirmOptions: MessageBoxOptions = {
+      type: 'warning', title: 'Installa estensione dal Chrome Web Store',
+      message: `Vuoi installare ${displayName}?`,
+      detail: 'L’estensione viene scaricata dal Chrome Web Store e può leggere o modificare i dati dei siti in base ai permessi richiesti. Installa solo estensioni di cui ti fidi.',
+      buttons: ['Installa', 'Annulla'], defaultId: 1, cancelId: 1, noLink: true
+    };
+    const confirm = mainWindow && !mainWindow.isDestroyed()
+      ? await dialog.showMessageBox(mainWindow, confirmOptions)
+      : await dialog.showMessageBox(confirmOptions);
+    if (confirm.response !== 0) return { ok: false, message: 'Installazione annullata.' };
+
+    mkdirSync(extensionRoot, { recursive: true });
+    rmSync(extensionPath, { recursive: true, force: true });
+    for (const entry of entries) {
+      const target = resolve(extensionPath, entry.path);
+      const relativePath = relative(extensionPath, target);
+      if (!relativePath || relativePath.startsWith(`..${sep}`) || relativePath === '..' || isAbsolute(relativePath)) {
+        throw new Error('Il pacchetto contiene un percorso non sicuro.');
+      }
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, entry.data);
+    }
+
+    const loaded = await ses.extensions.loadExtension(extensionPath);
+    if (loaded.id !== extensionId) {
+      // Without a usable key Electron derives the id from the folder; the install
+      // still works, so keep the extension and just report the difference.
+      console.warn(`[Umbrella] Store extension ${extensionId} loaded as ${loaded.id}.`);
+    }
+    database.extensions = database.extensions.filter((item) => item.id !== loaded.id && item.id !== extensionId && item.path !== extensionPath);
+    database.extensions.push({ id: loaded.id, name: loaded.name || displayName, version: loaded.version || manifest.version, path: extensionPath, enabled: true });
+    saveDatabase(); emitState();
+    return { ok: true, message: `${loaded.name || displayName} è stata installata dal Chrome Web Store.` };
+  } catch (error) {
+    console.warn('[Umbrella] Chrome Web Store install failed:', error);
+    return { ok: false, message: error instanceof Error ? error.message : 'Installazione non riuscita.' };
+  }
+});
 ipcMain.handle('extensions:set-enabled', async (_event, payload: { id: string; enabled: boolean }) => {
   const item = database.extensions.find((entry) => entry.id === payload?.id);
   if (!item || typeof payload.enabled !== 'boolean') return false;
@@ -1606,8 +2669,8 @@ ipcMain.handle('extensions:open-popup', async (_event, payload: { id?: string; p
 
   const windowBounds = mainWindow.getContentBounds();
   const workArea = screen.getDisplayMatching(mainWindow.getBounds()).workArea;
-  const width = Math.min(800, workArea.width);
-  const height = Math.min(600, workArea.height);
+  const width = Math.max(1, Math.min(360, workArea.width - 24));
+  const height = Math.max(1, Math.min(480, workArea.height - 24));
   const { right, bottom } = payload.position ?? {};
   if (typeof right !== 'number' || !Number.isFinite(right) || typeof bottom !== 'number' || !Number.isFinite(bottom)) {
     return { ok: false, message: 'Posizione popup non valida.' };
@@ -1639,16 +2702,53 @@ ipcMain.handle('extensions:open-popup', async (_event, payload: { id?: string; p
   extensionPopupWindow = popup;
   extensionPopupId = item.id;
   popup.on('closed', () => {
+    if (extensionPopupBlurTimer) {
+      clearTimeout(extensionPopupBlurTimer);
+      extensionPopupBlurTimer = null;
+    }
     if (extensionPopupWindow === popup) {
       extensionPopupWindow = null;
       extensionPopupId = '';
     }
   });
-  popup.on('blur', () => popup.close());
+  popup.on('focus', () => {
+    if (extensionPopupBlurTimer) {
+      clearTimeout(extensionPopupBlurTimer);
+      extensionPopupBlurTimer = null;
+    }
+  });
+  popup.on('blur', () => {
+    if (extensionPopupBlurTimer) clearTimeout(extensionPopupBlurTimer);
+    extensionPopupBlurTimer = setTimeout(() => {
+      extensionPopupBlurTimer = null;
+      if (!popup.isDestroyed() && BrowserWindow.getFocusedWindow() === mainWindow) popup.close();
+    }, 350);
+  });
 
   try {
     await popup.loadURL(popupUrl.href);
-    if (!popup.isDestroyed()) popup.show();
+    if (!popup.isDestroyed()) {
+      let dimensions = { width: 360, height: 480 };
+      try {
+        dimensions = await popup.webContents.executeJavaScript(`(() => {
+          const body = document.body;
+          const root = document.documentElement;
+          return {
+            width: Math.max(root?.scrollWidth ?? 0, body?.scrollWidth ?? 0),
+            height: Math.max(root?.scrollHeight ?? 0, body?.scrollHeight ?? 0)
+          };
+        })()`);
+      } catch (error) {
+        console.warn(`[Umbrella] Could not measure popup dimensions for ${item.name}:`, error);
+      }
+      popup.setBounds(calculateExtensionPopupBounds({
+        content: dimensions,
+        windowOrigin: { x: windowBounds.x, y: windowBounds.y },
+        anchor: { right, bottom },
+        workArea
+      }));
+      popup.show();
+    }
     return { ok: true };
   } catch (error) {
     console.warn(`[Umbrella] Could not load popup for ${item.name}:`, error);
@@ -1660,7 +2760,7 @@ ipcMain.handle('settings:clear-data', async () => {
   const clearOptions: MessageBoxOptions = {
     type: 'warning', title: 'Elimina dati di navigazione',
     message: 'Vuoi eliminare cookie, cache e dati dei siti?',
-    detail: 'Questa operazione non elimina i preferiti. Potrebbe disconnetterti dai siti.',
+    detail: 'Questa operazione elimina anche i permessi salvati per i siti, ma non i preferiti. Potrebbe disconnetterti dai siti.',
     buttons: ['Elimina dati', 'Annulla'], defaultId: 1, cancelId: 1
   };
   const answer = mainWindow && !mainWindow.isDestroyed()
@@ -1669,7 +2769,45 @@ ipcMain.handle('settings:clear-data', async () => {
   if (answer.response !== 0) return false;
   await session.fromPartition(DEFAULT_PARTITION).clearStorageData();
   await session.fromPartition(DEFAULT_PARTITION).clearCache();
+  database.settings.sitePermissions = {};
+  saveDatabase();
+  emitState();
   return true;
+});
+ipcMain.handle('app:uninstall', async () => {
+  if (process.platform !== 'win32' || !app.isPackaged) {
+    return { ok: false, message: 'La disinstallazione è disponibile solo nella versione installata per Windows.' };
+  }
+  const uninstallerPath = join(dirname(app.getPath('exe')), 'Uninstall Umbrella.exe');
+  if (!existsSync(uninstallerPath)) {
+    return { ok: false, message: 'Programma di disinstallazione non trovato. Se usi la versione portable, elimina il file Umbrella portable.' };
+  }
+  const options: MessageBoxOptions = {
+    type: 'warning',
+    title: 'Disinstalla Umbrella',
+    message: 'Vuoi avviare la disinstallazione di Umbrella?',
+    detail: 'Preferiti e dati di navigazione resteranno sul dispositivo. Se installerai di nuovo Umbrella, la configurazione iniziale verrà mostrata nuovamente.',
+    buttons: ['Avvia disinstallazione', 'Annulla'],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true
+  };
+  const answer = mainWindow && !mainWindow.isDestroyed()
+    ? await dialog.showMessageBox(mainWindow, options)
+    : await dialog.showMessageBox(options);
+  if (answer.response !== 0) return { ok: false, message: 'Disinstallazione annullata.' };
+
+  database.settings.onboardingCompleted = false;
+  saveDatabase();
+  flushDatabaseSaveSync();
+  const error = await shell.openPath(uninstallerPath);
+  if (error) {
+    console.error('[Umbrella] Could not launch the uninstaller:', error);
+    return { ok: false, message: `Impossibile avviare la disinstallazione: ${error}` };
+  }
+  const quitTimer = setTimeout(() => app.quit(), 1000);
+  quitTimer.unref?.();
+  return { ok: true, message: 'Programma di disinstallazione avviato.' };
 });
 ipcMain.handle('bookmarks:export', async () => {
   const saveChoice = mainWindow && !mainWindow.isDestroyed()
@@ -1740,9 +2878,9 @@ ipcMain.handle('bookmarks:import', async () => {
   }
 });
 
-ipcMain.handle('updates:get-state', () => updateController.getState());
-ipcMain.handle('updates:check', () => updateController.check());
-ipcMain.handle('updates:install', () => updateController.install());
+ipcMain.handle('updates:get-state', async () => (await getUpdateController()).getState());
+ipcMain.handle('updates:check', async () => (await getUpdateController()).check());
+ipcMain.handle('updates:install', async () => (await getUpdateController()).install());
 
 ipcMain.handle('window:action', (_event, action: string) => {
   if (!mainWindow) return;
@@ -1753,6 +2891,7 @@ ipcMain.handle('window:action', (_event, action: string) => {
 
 app.on('second-instance', (_event, commandLine) => {
   const externalUrl = commandLine.find((argument) => isSafeWebUrl(argument));
+  const externalHtml = findAssociatedHtmlFileUrl(commandLine);
   // Launching Umbrella while it is already running must bring the existing window
   // forward even when the second launch carries no URL.
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1760,28 +2899,73 @@ app.on('second-instance', (_event, commandLine) => {
     mainWindow.show();
     mainWindow.focus();
   }
-  if (externalUrl) navigate(externalUrl);
+  if (externalUrl) openExternalWebUrl(externalUrl);
+  else if (externalHtml) openAssociatedHtmlFile(externalHtml);
 });
+
+async function rearmOnboardingAfterUninstall() {
+  if (process.platform !== 'win32') return;
+  const key = 'HKCU\\Software\\Umbrella';
+  let stdout: string;
+  try {
+    ({ stdout } = await execFileAsync('reg.exe', ['query', key, '/v', 'PendingOnboarding'], {
+      windowsHide: true,
+      timeout: 3000
+    }));
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 1) return;
+    console.warn('[Umbrella] Could not check the reinstall setup marker:', error);
+    return;
+  }
+  if (!/PendingOnboarding\s+REG_SZ\s+1/i.test(stdout)) return;
+
+  database.settings.onboardingCompleted = false;
+  saveDatabase();
+  flushDatabaseSaveSync();
+  try {
+    await execFileAsync('reg.exe', ['delete', key, '/v', 'PendingOnboarding', '/f'], {
+      windowsHide: true,
+      timeout: 3000
+    });
+  } catch (error) {
+    console.warn('[Umbrella] Could not clear the reinstall setup marker:', error);
+  }
+}
 
 app.whenReady().then(async () => {
   if (!hasSingleInstanceLock) return;
+  logStartupTiming('Electron ready');
   database = loadDatabase();
-  tabSuspensionTimer = setInterval(suspendInactiveTabs, 30_000);
+  logStartupTiming('local database loaded');
+  startupStateReady = false;
+  startupStatePromise = rearmOnboardingAfterUninstall().then(() => {
+    logStartupTiming('onboarding marker checked');
+    startupStateReady = true;
+    if (startupStatePushPending) {
+      startupStatePushPending = false;
+      emitState();
+    }
+  });
+  tabSuspensionTimer = setInterval(() => {
+    suspendInactiveTabs();
+    suspendTabsUnderMemoryPressure();
+  }, 30_000);
   permissionRequestSweepTimer = setInterval(() => {
     denyPendingPermissions(pendingPermissionRequests.expire(Date.now()));
   }, 15_000);
-  discordPresence.sync(database.settings);
   nativeTheme.themeSource = database.settings.theme;
-  // Make Umbrella visible in Windows' Default apps chooser before the user asks
-  // to select it; this only registers capabilities and never takes ownership.
-  if (process.platform === 'win32') void registerWindowsBrowserCapabilities();
   configureSession(DEFAULT_PARTITION, false);
-  await restoreInstalledExtensions();
+  logStartupTiming('browser session configured');
   createWindow();
-  // Look for a new GitHub release once the window exists, without blocking startup.
-  void updateController.check();
-  // Do not hold the browser startup while filter lists are downloaded on first run.
-  void syncAdBlocker();
+  logStartupTiming('window creation started');
+  void restoreInstalledExtensions()
+    .then(() => {
+      logStartupTiming('extensions restored');
+      emitState();
+    })
+    .catch((error: unknown) => {
+      console.error('[Umbrella] Could not restore installed extensions:', error);
+    });
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
   nativeTheme.on('updated', emitState);
 });
@@ -1789,9 +2973,13 @@ app.on('before-quit', () => {
   isAppQuitting = true;
   if (tabSuspensionTimer) clearInterval(tabSuspensionTimer);
   if (blockedRequestUpdateTimer) clearTimeout(blockedRequestUpdateTimer);
+  if (adBlockerStartupTimer) { clearTimeout(adBlockerStartupTimer); adBlockerStartupTimer = null; }
+  if (adBlockStatsSaveTimer) { clearTimeout(adBlockStatsSaveTimer); adBlockStatsSaveTimer = null; }
   if (permissionRequestSweepTimer) clearInterval(permissionRequestSweepTimer);
   denyPendingPermissions(pendingPermissionRequests.drain());
   persistSession();
-  void discordPresence.dispose();
+  flushDatabaseSaveSync();
+  discordPresenceGeneration += 1;
+  if (discordPresence) void discordPresence.dispose();
 });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });

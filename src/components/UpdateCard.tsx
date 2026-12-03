@@ -84,7 +84,7 @@ export default function UpdateCard() {
 
   return (
     <section className="settings-card">
-      <div className="settings-card-title"><span>Aggiornamenti</span><span>10</span></div>
+      <div className="settings-card-title"><span>Aggiornamenti</span></div>
       <h3>{downloaded ? 'Aggiornamento pronto' : 'Tieni Umbrella al sicuro'}</h3>
       <p>{descriptionFor(state)}</p>
       {downloading && state?.percent !== null && state?.percent !== undefined && <div

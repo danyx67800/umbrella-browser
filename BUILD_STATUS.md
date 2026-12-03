@@ -1,4 +1,6 @@
-# Stato build — UMBRELLA 0.4.0
+# Stato build — snapshot storico UMBRELLA 0.4.0
+
+> Questo documento descrive verifiche e limiti del sorgente 0.4.0; non è lo stato della versione corrente. La versione di riferimento del progetto è indicata in `package.json` e al momento è 0.4.6.
 
 ## Modifiche incluse
 
@@ -46,3 +48,16 @@ Durante il test manuale, verificare: rilevazione dei browser installati e dei pr
 - La procedura diretta importa preferiti e cronologia. Password, carte di pagamento, cookie, sessioni, schede aperte ed estensioni non vengono trasferiti.
 - Per browser/profili non rilevati è disponibile l'importazione manuale HTML/JSON dei preferiti; la cronologia di tali browser non viene importata da quel percorso alternativo.
 - Windows conserva la scelta finale del browser predefinito: Umbrella registra i propri handler e apre la pagina corretta, ma l'utente deve confermare l'assegnazione dei protocolli.
+
+
+## Appendice — integrazione VPN per Umbrella 0.4.6
+
+Questa appendice documenta le modifiche successive allo snapshot storico sopra riportato.
+
+- Aggiunto il pannello VPN con layout scrollabile per evitare che la card di stato e il pulsante principale vengano tagliati. La finestra del popup VPN è stata ampliata; su display più bassi il contenuto scorre internamente.
+- Aggiunta la gestione reale di profili WireGuard su Windows: importazione `.conf`, validazione delle direttive, conservazione locale, installazione/rimozione del servizio di tunnel e rilevamento dell'handshake.
+- I dialoghi nativi e la richiesta UAC non devono chiudere automaticamente il popup VPN durante l'operazione.
+- I profili sono forniti dall'utente tramite provider esterni. Nessun server o servizio proprietario è incluso, quindi Umbrella non addebita nulla; restano applicabili i limiti del provider.
+- La connessione è di sistema e segue le route del file importato. Non è limitata a Umbrella e non include un Kill Switch dedicato.
+- Test unitari dedicati al parser e alle funzioni di stato: 8 superati. Controllo sintattico dei file TS/TSX modificati: superato.
+- La suite `npm test` ha eseguito 81 test: 80 superati; l’unico fallimento è il test Discord per il pacchetto `@xhayper/discord-rpc` assente dall’installazione parziale. Il type-check segnala che mancano i tipi `node` e `vite/client`. `npm ci` non ha raggiunto il registry npm (errore di rete EAI_AGAIN), quindi build Electron e type-check completo non sono stati completati. La prima verifica operativa deve essere eseguita su Windows 10/11 con WireGuard installato e un profilo `.conf` valido.

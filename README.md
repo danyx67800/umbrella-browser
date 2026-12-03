@@ -1,6 +1,6 @@
 # UMBRELLA
 
-**Umbrella 0.4.6** è un browser desktop Windows basato su Electron, Chromium, React e TypeScript. Include modalità performance, controlli privacy per sito e sospensione delle schede inattive, oltre alla Discord Activity e alle funzionalità di primo avvio e trasferimento dati browser.
+**Umbrella 0.4.11** è un browser desktop Windows basato su Electron, Chromium, React e TypeScript. Include modalità performance, controlli privacy per sito, sospensione delle schede inattive, estensioni compatibili e una procedura iniziale multilingua con trasferimento dati browser.
 
 ## Download
 
@@ -38,15 +38,16 @@ npm run dist
 
 ## Primo avvio
 
-La configurazione iniziale contiene tre passaggi:
+La procedura iniziale permette di scegliere Italiano, English, Deutsch, Français o Español; la lingua può essere cambiata anche in **Impostazioni → Aspetto e comportamento**. Include quattro passaggi:
 
 1. **Importa dati**: apre la finestra di rilevamento dei browser presenti sul PC. L'utente sceglie il browser, il profilo e i dati da trasferire.
 2. **Browser predefinito**: registra Umbrella nelle app browser disponibili e apre direttamente la pagina delle app predefinite di Windows. L'utente deve selezionare Umbrella e confermare HTTP e HTTPS.
-3. **Tema**: scelta tra chiaro, scuro e sistema.
+3. **VPN (facoltativa)**: guida alla configurazione del client WireGuard e all'importazione di un profilo del provider.
+4. **Tema**: scelta tra chiaro, scuro e sistema.
 
-Tutti i passaggi sono facoltativi: l'utente può continuare senza importare dati o senza impostare subito Umbrella come predefinito. La procedura di importazione resta disponibile anche in **Impostazioni → Trasferimento dati**.
+Tutti i passaggi sono facoltativi: l'utente può continuare senza importare dati, impostare subito Umbrella come predefinito o configurare la VPN. La procedura di importazione resta disponibile anche in **Impostazioni → Trasferimento dati**.
 
-La configurazione iniziale viene ricordata tra gli avvii e le reinstallazioni, senza cancellare i dati dell'utente. Quando viene introdotta una nuova revisione della procedura, questa viene mostrata una volta anche a chi aveva già installato Umbrella; in seguito non ricompare. Se è già stata completata, la procedura per il browser predefinito resta disponibile in **Impostazioni → Browser predefinito**.
+La configurazione iniziale viene ricordata tra gli avvii e non cancella i dati dell'utente. Dopo aver disinstallato e reinstallato la versione NSIS, la procedura viene mostrata di nuovo; la disinstallazione non elimina i dati personali. Se è già stata completata, la procedura per il browser predefinito resta disponibile in **Impostazioni → Browser predefinito** e la lingua in **Impostazioni → Aspetto e comportamento**.
 
 ## Importazione da altri browser
 
@@ -97,7 +98,7 @@ Poi apre `ms-settings:defaultapps?registeredAppUser=Umbrella`, la pagina di Wind
 
 Se hai già completato la configurazione iniziale, apri **Impostazioni → Browser predefinito** per riaprire la pagina di Windows e verificare la selezione.
 
-La gestione del protocollo include anche l'apertura di link HTTP/HTTPS quando Umbrella è già in esecuzione (seconda istanza) oppure quando viene avviato da Windows con un link.
+La gestione del protocollo apre i link HTTP/HTTPS in una scheda dedicata quando Umbrella è già in esecuzione. Se Windows apre un file `.htm` o `.html` esistente con Umbrella, viene caricato solo quel documento locale; la navigazione web non può aprire altri file locali.
 
 ## Discord Activity
 
@@ -105,27 +106,40 @@ Per mostrare sul profilo Discord che stai usando Umbrella, apri **Impostazioni �
 
 La presenza mostra solo che stai navigando con Umbrella. Non include URL, titoli delle pagine, cronologia o altri dati di navigazione. Puoi disattivarla in qualsiasi momento dalle impostazioni. Per una distribuzione pubblica, configura l'ID dell'applicazione Discord ufficiale del progetto.
 
+## VPN integrata (Windows)
+
+Umbrella include un pannello per gestire un tunnel WireGuard reale tramite il client ufficiale per Windows. Per usarlo senza pagare un abbonamento a Umbrella, importa un file `.conf` generato da un provider che offre un piano gratuito, ad esempio Proton VPN Free. Umbrella non gestisce una propria rete di server: disponibilità, Paesi e limiti dipendono dal provider.
+
+- Installa WireGuard per Windows e importa la configurazione `.conf` dalla sezione VPN della toolbar.
+- La connessione richiede l'autorizzazione amministratore di Windows e instrada il traffico secondo le route presenti nel profilo: normalmente è una VPN di sistema, non limitata alle schede di Umbrella.
+- L'interfaccia verifica il servizio WireGuard e l'handshake del peer prima di mostrare la connessione come attiva.
+- Il file `.conf` contiene una chiave privata e viene conservato localmente nei dati dell'app per poter riutilizzare il profilo. Rimuovi il profilo dal pannello per eliminare la copia locale. Non condividere il file.
+- Non è incluso un Kill Switch dedicato. Se il profilo non instrada IPv4 e IPv6, il pannello mostra un avviso: controlla la configurazione prima di navigare.
+
+Procedura dettagliata: [VPN_SETUP.md](VPN_SETUP.md).
+
 ## Privacy per sito e sospensione schede
 
 L'icona a sinistra della barra degli indirizzi apre i controlli privacy per l'origine HTTP/HTTPS corrente. Da qui puoi vedere i domini delle richieste bloccate (conteggio temporaneo, locale), escludere il sito dall'ad blocker e impostare i permessi di fotocamera/microfono, posizione, notifiche, lettura appunti e MIDI su **Chiedi**, **Consenti** o **Blocca**. Le modifiche ai filtri possono richiedere il ricaricamento della pagina. In modalità privata questi controlli per sito non sono disponibili e le richieste di permesso vengono negate.
 
 Il pulsante a forma di scudo nella toolbar apre un riepilogo delle richieste pubblicitarie e dei tracker bloccati per il sito corrente e permette di attivare o disattivare la protezione solo per quel sito. Il conteggio è temporaneo e locale. La sua visibilità si regola in **Personalizzazione → Barra degli strumenti**.
 
-In **Impostazioni → Esperienza** scegli dopo quanto tempo sospendere le schede inattive (mai, 5, 15, 30 o 60 minuti). L'impostazione predefinita è 30 minuti. Le schede attive, private, in caricamento o con audio non vengono sospese. La sospensione scarica la pagina dalla memoria e la ricarica quando la riapri: eventuali dati non salvati nei moduli possono andare persi.
+In **Impostazioni → Prestazioni** scegli dopo quanto tempo sospendere le schede inattive (mai, 5, 15, 30 o 60 minuti). L'impostazione predefinita è 30 minuti. Le schede attive, private, in caricamento o con audio non vengono sospese. La sospensione scarica la pagina dalla memoria e la ricarica quando la riapri: eventuali dati non salvati nei moduli possono andare persi.
 
 ## Altre funzionalità presenti
 
 - Toolbar compatta e sidebar verticale comprimibile.
 - Schede Chromium reali tramite `WebContentsView`, favicon e menu schede nativo.
-- Nuova scheda con orologio, ricerca DuckDuckGo, scorciatoie e wallpaper personalizzabile.
+- Nuova scheda con orologio, ricerca DuckDuckGo, accessi rapidi indipendenti dai preferiti e wallpaper personalizzabile.
 - !bang diretti per YouTube, Google, Wikipedia, Reddit, GitHub, Amazon, Bing e Maps; i bang non riconosciuti vengono inoltrati a DuckDuckGo.
 - Preferiti e cronologia locali.
 - Download manager con menu dei download recenti e stima del tempo rimanente.
 - Schede private apribili dal pulsante Incognito nella toolbar o dal menu contestuale delle schede; usano sessioni separate e non vengono salvate in cronologia/sessione.
+- I download privati sono visibili solo mentre è attiva una scheda privata e spariscono dall'elenco quando questa viene chiusa; il file scelto dall'utente resta sul disco.
 - Estensioni da cartelle già estratte Manifest V3, con i limiti delle API Electron.
 - Ad blocker Ghostery con filtri pubblicitari e anti-tracking.
 - Discord Rich Presence/Activity facoltativa, con logo Umbrella e Application ID configurabile.
-- Modalità performance attivabile dalla toolbar: mantiene schede, barra indirizzi ed estensioni, rimuove gli elementi decorativi della nuova scheda e disattiva animazioni/transizioni dell'interfaccia.
+- Modalità performance attivabile dalla toolbar: mantiene schede, ricerca e accessi rapidi, riduce gli effetti decorativi e disattiva animazioni/transizioni. Il controllo per uscire resta visibile anche se nascosto nella personalizzazione.
 - Privacy per sito: permessi salvabili, eccezioni dell'ad blocker e conteggio locale delle richieste bloccate.
 - Sospensione automatica configurabile delle schede inattive per liberare memoria.
 - Tema chiaro/scuro/sistema.
@@ -147,11 +161,13 @@ I dati browser sono conservati nella directory `userData/Umbrella`, distinta dai
 
 - `Ctrl+L`: barra degli indirizzi
 - `Ctrl+T`: nuova scheda
+- `Ctrl+Shift+N`: nuova scheda privata
 - `Ctrl+W`: chiudi scheda
 - `Ctrl+Shift+T`: ripristina scheda
 - `Ctrl+R`: ricarica
 - `Ctrl+F`: trova nella pagina
 - `Ctrl+Tab`: scheda successiva
+- `Ctrl+Shift+Tab`: scheda precedente
 - Clic centrale sulla scheda: chiudi scheda
 - Tasto destro sulla scheda: menu contestuale
 
