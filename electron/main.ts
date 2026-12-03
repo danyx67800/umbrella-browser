@@ -2135,22 +2135,7 @@ registerAppIpcHandler('backup:export', async (event) => {
   if (!safeStorage.isEncryptionAvailable()) {
     return { ok: false, message: 'La crittografia di Windows non è disponibile: impossibile creare un backup cifrato.' };
   }
-  const vpnProfiles: { name: string; config: string; meta: Record<string, unknown> }[] = [];
-  try {
-    const directory = vpnProfilesDirectory();
-    for (const entry of readdirSync(directory)) {
-      if (!entry.toLowerCase().endsWith('.conf')) continue;
-      try {
-        const config = readFileSync(join(directory, entry), 'utf8');
-        const metaPath = join(directory, `${entry.slice(0, -'.conf'.length)}.json`);
-        const meta = existsSync(metaPath)
-          ? JSON.parse(readFileSync(metaPath, 'utf8')) as Record<string, unknown>
-          : {};
-        const name = typeof meta.name === 'string' && meta.name ? meta.name : entry.slice(0, -'.conf'.length);
-        vpnProfiles.push({ name, config, meta });
-      } catch { /* una .conf illeggibile non invalida il resto del backup */ }
-    }
-  } catch { /* VPN was never configured: nothing to export */ }
+  const vpnProfiles = await getVpnManager().exportProfilesForBackup();
   const { createBackup, serializeBackup } = await import('./backup');
   logStartupTiming('backup module loaded');
   const backup = createBackup({
@@ -2236,13 +2221,7 @@ registerAppIpcHandler('backup:import', async (event) => {
   let importedProfiles = 0;
   if (backup.vpnProfiles.length) {
     try {
-      mkdirSync(vpnProfilesDirectory(), { recursive: true });
-      for (const profile of backup.vpnProfiles) {
-        const id = randomUUID();
-        writeFileSync(join(vpnProfilesDirectory(), `${id}.conf`), profile.config, { mode: 0o600 });
-        writeFileSync(join(vpnProfilesDirectory(), `${id}.json`), JSON.stringify({ ...profile.meta, id, name: profile.name, createdAt: Date.now() }, null, 2));
-        importedProfiles += 1;
-      }
+      importedProfiles = await getVpnManager().importProfilesFromBackup(backup.vpnProfiles);
     } catch (error) {
       console.error('[Umbrella] Could not import VPN profiles from the backup:', error);
     }
