@@ -235,7 +235,7 @@ export default function VpnPanel({ language }: { language: LanguageCode }) {
           <div className="vpn-profile-list">
             {status.profiles.map((profile) => (
               <div className={`vpn-profile-row ${selectedId === profile.id ? 'is-selected' : ''}`} key={profile.id}>
-                <button className="vpn-profile-select" type="button" onClick={() => setSelectedId(profile.id)} disabled={isConnected || isConnecting || isStalled || busy} aria-pressed={selectedId === profile.id}>
+                <button className="vpn-profile-select" type="button" onClick={() => setSelectedId(profile.id)} disabled={isTunnelActive || isConnecting || isStalled || busy} aria-pressed={selectedId === profile.id}>
                   <span className="vpn-profile-flag">{profile.country?.flag ?? '🌐'}</span>
                   <span className="vpn-profile-copy">
                     <strong>{profile.name}</strong>
@@ -243,7 +243,7 @@ export default function VpnPanel({ language }: { language: LanguageCode }) {
                   </span>
                   {selectedId === profile.id && <Check size={14} className="vpn-profile-check" />}
                 </button>
-                <button className="vpn-profile-remove" type="button" onClick={() => void removeProfile(profile.id)} disabled={busy || isConnected || isConnecting || isStalled} aria-label={`${t('Rimuovi il profilo')} ${profile.name}`} title={t('Rimuovi profilo')}>
+                <button className="vpn-profile-remove" type="button" onClick={() => void removeProfile(profile.id)} disabled={busy || isTunnelActive || isConnecting || isStalled} aria-label={`${t('Rimuovi il profilo')} ${profile.name}`} title={t('Rimuovi profilo')}>
                   {removingId === profile.id ? <LoaderCircle size={13} className="vpn-spin" /> : <Trash2 size={13} />}
                 </button>
               </div>
