@@ -22,11 +22,16 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - name: Generate dependency audit report
+        run: node scripts/summarize-npm-audit.mjs
+        continue-on-error: true
       - run: npm run dist
-      - name: Upload Windows packages
+      - name: Upload Windows packages and audit report
         uses: actions/upload-artifact@v4
         with:
           name: umbrella-windows-packages-${{ github.sha }}
-          path: release/*
+          path: |
+            release/*
+            npm-audit.json
           if-no-files-found: error
           retention-days: 14
