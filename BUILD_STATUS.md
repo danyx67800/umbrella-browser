@@ -29,6 +29,9 @@ This verifies the baseline commit, not the current 0.5 development branch.
 - [x] Store new VPN profiles encrypted with Windows OS-backed protection.
 - [x] Add guarded migration for legacy plaintext profiles.
 - [x] Route VPN backup export and restore through the profile manager.
+- [x] Remove stale plaintext tunnel working files after Windows confirms the service has stopped.
+- [x] Preserve temporary VPN files when the Windows service state is unknown.
+- [x] Upload NSIS and portable packages as a downloadable CI artifact.
 - [ ] Run the full CI suite on the development branch.
 - [ ] Verify encrypted profile migration and tunnel lifecycle on Windows 10/11.
 - [ ] Verify NSIS and portable packages.
