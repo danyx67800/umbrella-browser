@@ -4,12 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CdpConnection } from '../cdp.ts';
 import { findEngine, readDevToolsActivePort } from '../engine.ts';
-import { COMPANION_EXTENSION_ID, COMPANION_EXTENSION_ORIGIN } from '../extension-identity.ts';
-import { bundledEngineCandidates, installationRoot } from '../paths.ts';
+import { adBlockEnginePath, bundledEngineCandidates, installationRoot } from '../paths.ts';
 
 /**
- * End-to-end check of the new architecture against a real engine:
- * shell -> ungoogled-chromium -> DevTools -> companion extension -> pages.
+ * End-to-end check of the extension-free architecture against a real engine:
+ * shell -> ungoogled-chromium -> DevTools -> loopback UI -> in-process filters.
  * Runs headless in a temporary data directory, so it never touches the user's
  * profile and does not open a window.
  */
@@ -37,7 +36,11 @@ type RpcState = {
   version: string;
   engineVersion: string | null;
   tabs: { id: string; title: string; url: string; suspended: boolean; incognito: boolean }[];
+  activeTabId: string;
+  settings: { sitePermissions: Record<string, Record<string, boolean>> };
 };
+
+type UiConfig = { port: number; token: string; version: string };
 
 async function main() {
   const engine = findEngine({ bundledDirectories: bundledEngineCandidates(), env: process.env });
@@ -48,11 +51,15 @@ async function main() {
   }
   record('motore individuato', true, engine);
 
-  if (!existsSync(join(installationRoot(), 'extension', 'pages', 'newtab.html'))) {
-    console.error('Pagine dell’estensione mancanti: esegui `npm run build`.');
+  if (!existsSync(join(installationRoot(), 'ui', 'newtab.html'))) {
+    console.error('Interfaccia mancante: esegui `npm run build`.');
     process.exitCode = 1;
     return;
   }
+  record('interfaccia compilata', true, join(installationRoot(), 'ui'));
+
+  const filtersReady = existsSync(adBlockEnginePath());
+  record('filtri compilati', filtersReady, filtersReady ? adBlockEnginePath() : 'esegui `npm run adblock:build`');
 
   const dataDirectory = mkdtempSync(join(tmpdir(), 'umbrella-verify-'));
   const child = spawn(process.execPath, [join(installationRoot(), 'runtime', 'cli.ts'), '--headless'], {
@@ -74,12 +81,13 @@ async function main() {
       return parsed.port && parsed.token ? parsed : null;
     } catch { return null; }
   }, 90_000);
+  const uiOrigin = `http://127.0.0.1:${ipc.port}`;
   record('shell in ascolto su loopback', true, `porta ${ipc.port}`);
 
   const rpc = async <T>(method: string, params: Record<string, unknown> = {}): Promise<T> => {
-    const response = await fetch(`http://127.0.0.1:${ipc.port}/rpc`, {
+    const response = await fetch(`${uiOrigin}/rpc`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-umbrella-token': ipc.token, origin: COMPANION_EXTENSION_ORIGIN },
+      headers: { 'content-type': 'application/json', 'x-umbrella-token': ipc.token },
       body: JSON.stringify({ method, params }),
       signal: AbortSignal.timeout(30_000)
     });
@@ -88,12 +96,17 @@ async function main() {
     return payload.result as T;
   };
 
-  const rejected = await fetch(`http://127.0.0.1:${ipc.port}/rpc`, {
+  const rejected = await fetch(`${uiOrigin}/rpc`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-umbrella-token': 'wrong', origin: COMPANION_EXTENSION_ORIGIN },
+    headers: { 'content-type': 'application/json', 'x-umbrella-token': 'wrong' },
     body: JSON.stringify({ method: 'getState' })
   }).catch(() => null);
   record('RPC rifiuta un token errato', rejected?.status === 401, `HTTP ${rejected?.status}`);
+
+  const config = await fetch(`${uiOrigin}/ui/config.json`).then((response) => response.json() as Promise<UiConfig>).catch(() => null);
+  record('configurazione UI servita in same-origin', Boolean(config?.token), config ? `versione ${config.version}` : 'non leggibile');
+  const foreignConfig = await fetch(`${uiOrigin}/ui/config.json`, { headers: { origin: 'https://evil.example' } }).catch(() => null);
+  record('configurazione UI negata a un altro sito', foreignConfig?.status === 403, `HTTP ${foreignConfig?.status}`);
 
   // ipc.json is written before the engine starts: wait for the controller.
   const ready = await (async () => {
@@ -108,14 +121,41 @@ async function main() {
   record('versione shell 0.4.11', ready.version === '0.4.11', ready.version);
   record('motore avviato dal controller', Boolean(ready.engineVersion), ready.engineVersion ?? 'sconosciuta');
 
+  const newTab = await (async () => {
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline) {
+      const current = await rpc<RpcState>('getState');
+      const tab = current.tabs.find((item) => item.url.startsWith(`${uiOrigin}/ui/newtab.html`));
+      if (tab) return tab;
+      await sleep(300);
+    }
+    return null;
+  })();
+  record('nuova scheda del browser servita da Umbrella (senza estensione)', Boolean(newTab), newTab?.url ?? 'nessuna scheda UI');
+
   const devtools = await waitFor('DevToolsActivePort', () => readDevToolsActivePort(join(dataDirectory, 'profile', 'DevToolsActivePort')), 60_000);
   const cdp = await CdpConnection.connect(`ws://127.0.0.1:${devtools.port}${devtools.webSocketPath}`, { connectTimeoutMs: 20_000 });
-  const targets = await cdp.send<{ targetInfos: { type: string; url: string; targetId: string }[] }>('Target.getTargets');
-  const worker = targets.targetInfos.find((target) => target.type === 'service_worker' && target.url.includes(COMPANION_EXTENSION_ID));
-  record('estensione companion caricata', Boolean(worker), worker?.url ?? 'service worker non trovato');
 
-  const page = await cdp.send<{ targetId: string }>('Target.createTarget', { url: `${COMPANION_EXTENSION_ORIGIN}/pages/newtab.html` });
-  const attached = await cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId: page.targetId, flatten: true });
+  const targets = await cdp.send<{ targetInfos: { type: string; url: string; targetId: string }[] }>('Target.getTargets');
+  // Chromium ships component extensions of its own; what matters is that the
+  // Umbrella interface is not one of them anymore.
+  const extensionTarget = targets.targetInfos.find((target) =>
+    target.url.startsWith('chrome-extension://')
+    && (target.url.includes('ofgfjpdnapmjnabiecnnhiplgfljcljp') || target.url.includes('/pages/newtab.html'))
+  );
+  record('nessuna estensione Umbrella caricata', !extensionTarget, extensionTarget?.url ?? 'nessun target Umbrella chrome-extension');
+
+  const created = await cdp.send<{ targetId: string }>('Target.createTarget', { url: 'chrome://newtab/' });
+  let rewritten = '';
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    await sleep(250);
+    const current = await cdp.send<{ targetInfos: { targetId: string; url: string }[] }>('Target.getTargets');
+    rewritten = current.targetInfos.find((target) => target.targetId === created.targetId)?.url ?? '';
+    if (rewritten.startsWith(`${uiOrigin}/ui/newtab.html`)) break;
+  }
+  record('nuova scheda nativa reindirizzata alla UI di Umbrella', rewritten.startsWith(`${uiOrigin}/ui/newtab.html`), rewritten || 'nessun URL');
+
+  const attached = await cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId: created.targetId, flatten: true });
   await cdp.send('Runtime.enable', {}, attached.sessionId);
   let title = '';
   for (let attempt = 0; attempt < 40 && !title.includes('Umbrella'); attempt += 1) {
@@ -128,43 +168,63 @@ async function main() {
   }
   record('nuova scheda Umbrella renderizzata', title.includes('Umbrella'), title || 'titolo vuoto');
 
-  const panel = await cdp.send<{ targetId: string }>('Target.createTarget', { url: `${COMPANION_EXTENSION_ORIGIN}/pages/panel.html` });
-  const panelSession = await cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId: panel.targetId, flatten: true });
-  await cdp.send('Runtime.enable', {}, panelSession.sessionId);
-  let panelReady = false;
-  for (let attempt = 0; attempt < 40 && !panelReady; attempt += 1) {
-    await sleep(250);
-    const evaluated = await cdp.send<{ result?: { value?: boolean } }>('Runtime.evaluate', {
-      expression: "Boolean(document.querySelector('.panel-shell'))",
-      returnByValue: true
-    }, panelSession.sessionId).catch(() => ({ result: {} as { value?: boolean } }));
-    panelReady = evaluated.result?.value === true;
-  }
+  const panelOpened = await rpc<boolean>('openPanel', { section: 'settings' });
+  const panelTab = await (async () => {
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline) {
+      const current = await rpc<RpcState>('getState');
+      const tab = current.tabs.find((item) => item.url.startsWith(`${uiOrigin}/ui/panel.html`));
+      if (tab) return tab;
+      await sleep(300);
+    }
+    return null;
+  })();
+  const panelSession = panelTab
+    ? (await cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId: panelTab.id, flatten: true })).sessionId
+    : '';
+  if (panelSession) await cdp.send('Runtime.enable', {}, panelSession);
   let panelText = '';
-  for (let attempt = 0; attempt < 40; attempt += 1) {
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    if (!panelSession) break;
     const evaluated = await cdp.send<{ result?: { value?: string } }>('Runtime.evaluate', {
-      expression: "document.body.innerText.slice(0, 240)",
+      expression: 'document.body.innerText.slice(0, 200)',
       returnByValue: true
-    }, panelSession.sessionId).catch(() => ({ result: {} as { value?: string } }));
+    }, panelSession).catch(() => ({ result: {} as { value?: string } }));
     panelText = evaluated.result?.value ?? '';
-    if (panelText.includes('Preferiti') && !panelText.includes('non è avviato')) break;
+    if (panelText.includes('Preferiti')) break;
     await sleep(250);
   }
-  const api = await cdp.send<{ result?: { value?: string } }>('Runtime.evaluate', {
-    expression: "JSON.stringify({ nav: document.querySelectorAll('.panel-nav button').length, sidePanel: typeof chrome.sidePanel })",
-    returnByValue: true
-  }, panelSession.sessionId).catch(() => ({ result: {} as { value?: string } }));
-  record('pannello Umbrella renderizzato con i dati della shell', panelReady && !panelText.includes('non è avviato'), api.result?.value ?? 'non montato');
+  record('pannello Umbrella aperto dal browser', panelOpened && Boolean(panelTab), panelTab?.url ?? 'scheda non trovata');
+  record('pannello Umbrella renderizzato con i dati della shell', panelText.includes('Preferiti'), panelText.slice(0, 60) || 'testo vuoto');
 
-  const opened = await rpc<string>('openTab', { url: 'https://example.com' });
-  record('apertura scheda via shell', Boolean(opened), String(opened));
+  const opened = await rpc<boolean>('openTab', { url: 'https://example.com' });
   let exampleTab: RpcState['tabs'][number] | undefined;
   for (let attempt = 0; attempt < 60 && !exampleTab; attempt += 1) {
     await sleep(500);
     const current = await rpc<RpcState>('getState');
     exampleTab = current.tabs.find((tab) => tab.url.includes('example.com'));
   }
-  record('navigazione tracciata dal controller', Boolean(exampleTab), exampleTab?.url ?? 'scheda non presente');
+  record('apertura scheda via shell', opened && Boolean(exampleTab), exampleTab?.url ?? 'scheda non presente');
+
+  // A blank tab first, so the controller has enabled request interception
+  // before the ad request starts.
+  const adPage = await cdp.send<{ targetId: string }>('Target.createTarget', { url: 'about:blank' });
+  const adSession = await cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId: adPage.targetId, flatten: true });
+  await sleep(1_500);
+  await cdp.send('Page.navigate', { url: 'https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js' }, adSession.sessionId).catch(() => ({}));
+  let adStats = { blocked: 0, requests: 0, topDomains: [] as { domain: string; count: number }[] };
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    await sleep(500);
+    adStats = await rpc<typeof adStats>('getAdBlockStats', { tabId: adPage.targetId });
+    if (adStats.blocked > 0) break;
+  }
+  record('blocco annunci nel processo del browser', adStats.blocked > 0, `${adStats.blocked} bloccate su ${adStats.requests} richieste`);
+
+  const applied = await rpc<boolean>('setSitePermission', { origin: 'https://example.com', permission: 'geolocation', allowed: false });
+  const afterPermission = await rpc<RpcState>('getState');
+  record('permessi per sito impostati da Chromium',
+    applied && afterPermission.settings.sitePermissions['https://example.com']?.geolocation === false,
+    `applied=${applied}`);
 
   if (exampleTab) {
     const frozen = await rpc<boolean>('suspendTab', { id: exampleTab.id });

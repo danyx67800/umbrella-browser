@@ -59,6 +59,14 @@ type TabSession = {
   inactiveSince: number | null;
   loadingSince: number | null;
   lastActiveAt: number;
+  blockedCount: number;
+  requestCount: number;
+  blockedDomains: Map<string, number>;
+};
+
+type AdBlockHooks = {
+  enabled: boolean;
+  shouldBlock(input: { url: string; sourceUrl: string; resourceType: string; tabId: string }): boolean;
 };
 
 export type LaunchRequest = {
@@ -68,6 +76,11 @@ export type LaunchRequest = {
   downloadsDirectory: string;
   incognito?: boolean;
   urls?: string[];
+  /** Browser-owned new tab page served by the shell. */
+  newTabUrl?: string;
+  /** Loopback origin of the shell's UI, never filtered. */
+  ownOrigin?: string;
+  adBlock?: AdBlockHooks;
   /** Only a Windows-associated .htm/.html file may open from disk. */
   localHtmlUrl?: string | null;
   performanceMode?: boolean;
@@ -94,6 +107,13 @@ export class BrowserController {
   private readonly navigationListeners = new Set<(tab: TabSummary) => void>();
   private activeTabId = '';
   private downloadsDirectory: string;
+  private readonly newTabUrl: string;
+  private readonly ownOrigin: string;
+  private readonly adBlockHook?: AdBlockHooks['shouldBlock'];
+  private adBlockEnabled: boolean;
+  private blockedSinceStart = 0;
+  private requestsSinceStart = 0;
+  private readonly rewriteInFlight = new Set<string>();
   private shuttingDown = false;
   private readonly onExit: () => void;
   private readonly onTabClosed?: (tab: TabSummary) => void;
@@ -106,6 +126,9 @@ export class BrowserController {
     child: ChildProcess;
     exits: Promise<void>;
     downloadsDirectory: string;
+    newTabUrl?: string;
+    ownOrigin?: string;
+    adBlock?: AdBlockHooks;
     onTabClosed?: (tab: TabSummary) => void;
   }) {
     this.engine = options.engine;
@@ -114,6 +137,10 @@ export class BrowserController {
     this.connection = options.connection;
     this.child = options.child;
     this.downloadsDirectory = options.downloadsDirectory;
+    this.newTabUrl = options.newTabUrl ?? '';
+    this.ownOrigin = (options.ownOrigin ?? '').replace(/\/$/, '');
+    this.adBlockHook = options.adBlock?.shouldBlock;
+    this.adBlockEnabled = options.adBlock?.enabled ?? false;
     this.onTabClosed = options.onTabClosed;
     this.onExit = () => {
       if (!this.shuttingDown) this.emit();
@@ -170,6 +197,9 @@ export class BrowserController {
       child,
       exits,
       downloadsDirectory: request.downloadsDirectory,
+      newTabUrl: request.newTabUrl,
+      ownOrigin: request.ownOrigin,
+      adBlock: request.adBlock,
       onTabClosed: request.onTabClosed
     });
 
@@ -198,6 +228,10 @@ export class BrowserController {
 
   private handleEvent(event: { method: string; params: Record<string, unknown>; sessionId?: string }) {
     switch (event.method) {
+      case 'Fetch.requestPaused': {
+        void this.handlePausedRequest(event);
+        return;
+      }
       case 'Target.targetCreated':
       case 'Target.targetInfoChanged': {
         const info = (event.params.targetInfo ?? {}) as TargetInfo;
@@ -205,6 +239,7 @@ export class BrowserController {
         const session = this.tabs.get(info.targetId);
         if (session) {
           session.info = { ...session.info, ...info };
+          this.maybeRewriteNewTab(session);
           this.emit();
         } else {
           void this.trackTarget(info);
@@ -247,6 +282,7 @@ export class BrowserController {
           session.info.url = frame.url;
           session.suspended = false;
           void this.refreshNavigationState(session);
+          this.maybeRewriteNewTab(session);
           this.emit();
           for (const listener of this.navigationListeners) {
             try { listener(this.toSummary(session)); } catch { /* listener errors stay local */ }
@@ -331,13 +367,136 @@ export class BrowserController {
       canGoForward: false,
       inactiveSince: null,
       loadingSince: null,
-      lastActiveAt: 0
+      lastActiveAt: 0,
+      blockedCount: 0,
+      requestCount: 0,
+      blockedDomains: new Map()
     };
     this.tabs.set(info.targetId, session);
     if (!this.order.includes(info.targetId)) this.order.push(info.targetId);
     if (!this.activeTabId) this.activeTabId = info.targetId;
     await this.refreshNavigationState(session);
+    await this.configureAdBlock(session);
+    this.maybeRewriteNewTab(session);
     this.emit();
+  }
+
+  private async configureAdBlock(session: TabSession) {
+    if (!this.adBlockEnabled || !this.adBlockHook || !session.sessionId) return;
+    await this.connection.send('Fetch.enable', {
+      patterns: [
+        { urlPattern: 'http://*/*', requestStage: 'Request' },
+        { urlPattern: 'https://*/*', requestStage: 'Request' }
+      ]
+    }, session.sessionId).catch(() => ({}));
+  }
+
+  /**
+   * Every HTTP(S) request pauses here. The shell decides, this method only
+   * answers the protocol; a failure always resumes the request so a page can
+   * never hang behind the filter engine.
+   */
+  private async handlePausedRequest(event: { params: Record<string, unknown>; sessionId?: string }) {
+    const sessionId = event.sessionId;
+    const requestId = String(event.params.requestId ?? '');
+    if (!sessionId || !requestId) return;
+    const request = (event.params.request ?? {}) as { url?: string };
+    const url = String(request.url ?? '');
+    const resourceType = String(event.params.resourceType ?? 'Other');
+    const session = this.bySession(sessionId);
+    const pass = () => this.connection.send('Fetch.continueRequest', { requestId }, sessionId).catch(() => ({}));
+    if (!session || !/^https?:/i.test(url) || !this.adBlockEnabled || !this.adBlockHook) {
+      await pass();
+      return;
+    }
+    if (this.ownOrigin && url.startsWith(`${this.ownOrigin}/`)) {
+      await pass();
+      return;
+    }
+    session.requestCount += 1;
+    this.requestsSinceStart += 1;
+    let blocked = false;
+    try {
+      blocked = this.adBlockHook({ url, sourceUrl: session.info.url, resourceType, tabId: session.targetId });
+    } catch {
+      blocked = false;
+    }
+    if (!blocked) {
+      await pass();
+      return;
+    }
+    session.blockedCount += 1;
+    this.blockedSinceStart += 1;
+    const hostname = hostnameOf(url);
+    if (hostname) session.blockedDomains.set(hostname, (session.blockedDomains.get(hostname) ?? 0) + 1);
+    await this.connection.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, sessionId).catch(() => ({}));
+  }
+
+  private maybeRewriteNewTab(session: TabSession) {
+    const url = session.info.url;
+    if (!this.newTabUrl || !session.sessionId) return;
+    if (url !== 'chrome://newtab/' && url !== 'chrome://newtab') return;
+    if (this.rewriteInFlight.has(session.targetId)) return;
+    this.rewriteInFlight.add(session.targetId);
+    void this.connection.send('Page.navigate', { url: this.newTabUrl }, session.sessionId)
+      .catch(() => ({}))
+      .finally(() => {
+        const timer = setTimeout(() => this.rewriteInFlight.delete(session.targetId), 4000);
+        timer.unref?.();
+      });
+  }
+
+  async setAdBlockEnabled(enabled: boolean) {
+    if (this.adBlockEnabled === enabled) return;
+    this.adBlockEnabled = enabled;
+    for (const session of this.tabs.values()) {
+      if (!session.sessionId) continue;
+      if (enabled) await this.configureAdBlock(session);
+      else await this.connection.send('Fetch.disable', {}, session.sessionId).catch(() => ({}));
+    }
+    this.emit();
+  }
+
+  adBlockStats(tabId: string) {
+    const session = this.tabs.get(tabId);
+    if (!session) return { blocked: 0, requests: 0, topDomains: [] as { domain: string; count: number }[] };
+    return {
+      blocked: session.blockedCount,
+      requests: session.requestCount,
+      topDomains: [...session.blockedDomains.entries()]
+        .sort((left, right) => right[1] - left[1])
+        .slice(0, 5)
+        .map(([domain, count]) => ({ domain, count }))
+    };
+  }
+
+  adBlockTotals() {
+    return { blocked: this.blockedSinceStart, requests: this.requestsSinceStart };
+  }
+
+  /**
+   * Chromium's own permission store, set through the protocol. The old build
+   * used contentSettings from the extension; this is the browser-native path.
+   */
+  async setPermission(origin: string, permission: string, allowed: boolean | null) {
+    const names: Record<string, string[]> = {
+      media: ['videoCapture', 'audioCapture'],
+      geolocation: ['geolocation'],
+      notifications: ['notifications'],
+      'clipboard-read': ['clipboardReadWrite'],
+      midiSysex: ['midiSysex']
+    };
+    const types = names[permission];
+    if (!types) return false;
+    const setting = allowed === null ? 'prompt' : allowed ? 'granted' : 'denied';
+    try {
+      for (const name of types) {
+        await this.connection.send('Browser.setPermission', { permission: { name }, setting, origin });
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private async refreshNavigationState(session: TabSession) {
@@ -362,7 +521,7 @@ export class BrowserController {
       incognito: session.incognito,
       faviconUrl: null,
       suspended: session.suspended,
-      isNewTab: !url || url === 'about:blank' || url.startsWith('chrome-extension://'),
+      isNewTab: this.isNewTabUrl(url),
       loadingSince: session.loadingSince,
       inactiveSince: session.inactiveSince
     };
@@ -598,6 +757,22 @@ export class BrowserController {
 
   async faviconFor(url: string): Promise<string | null> {
     return url ? null : null;
+  }
+
+  private isNewTabUrl(url: string) {
+    return !url
+      || url === 'about:blank'
+      || url === 'chrome://newtab/'
+      || url === 'chrome://newtab'
+      || Boolean(this.newTabUrl && url.startsWith(this.newTabUrl));
+  }
+}
+
+function hostnameOf(url: string) {
+  try {
+    return new URL(url).hostname || null;
+  } catch {
+    return null;
   }
 }
 

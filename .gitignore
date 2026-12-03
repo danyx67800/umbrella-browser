@@ -2,12 +2,10 @@ node_modules/
 out/
 release/
 dist/
-extension/pages/
-extension/pages/runtime-config.json
+ui/
+data/adblock-engine.bin
 engine/
 *.log
 .DS_Store
 Thumbs.db
 .freebuff/
-extension/_metadata/
-extension/pages/runtime-config.json

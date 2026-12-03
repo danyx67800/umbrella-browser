@@ -7,10 +7,8 @@ import { APP_VERSION, migrateLegacyData } from './paths.ts';
 
 const readPackageVersion = () => (JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8')) as { version: string }).version;
 
-test('the shell, package and extension share one version', () => {
+test('the shell and the package share one version', () => {
   assert.equal(APP_VERSION, readPackageVersion());
-  const manifest = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'extension', 'manifest.json'), 'utf8')) as { version: string };
-  assert.equal(manifest.version, APP_VERSION);
 });
 
 test('legacy Electron data is adopted only once', () => {

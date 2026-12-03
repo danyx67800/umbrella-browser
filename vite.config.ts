@@ -3,9 +3,9 @@ import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 
 /**
- * The React UI now runs inside the companion extension: a new tab page, the
- * side panel/settings window and nothing else. The browser chrome itself is
- * ungoogled-chromium's own.
+ * The React UI is served by Umbrella's own loopback server and opened by the
+ * browser: a new tab page and the panel/settings page. There is no extension
+ * and the browser chrome itself is ungoogled-chromium's own.
  */
 export default defineConfig({
   root: resolve(__dirname, 'src/pages'),
@@ -13,7 +13,7 @@ export default defineConfig({
   publicDir: resolve(__dirname, 'public'),
   plugins: [react()],
   build: {
-    outDir: resolve(__dirname, 'extension/pages'),
+    outDir: resolve(__dirname, 'ui'),
     emptyOutDir: true,
     target: 'chrome120',
     rollupOptions: {

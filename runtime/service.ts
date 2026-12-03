@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
+import { loadFilterEngine, type LoadedFilterEngine } from './adblock.ts';
 import { BrowserController, type DownloadSummary, type TabSummary } from './browser.ts';
 import { createBackup, mergeImportedSettings, parseBackup, serializeBackup } from './backup.ts';
 import { parseBookmarkHtml } from './bookmarks.ts';
@@ -14,7 +15,7 @@ import { applyDefaultBrowserRegistration, checkDefaultBrowser } from './default-
 import { openWithSystem, pickPath } from './dialogs.ts';
 import { DiscordPresenceController } from './discord-presence.ts';
 import type { EngineInfo } from './engine.ts';
-import { APP_VERSION, downloadsDirectory, extensionsDirectory, installationRoot, profileDirectory, umbrellaDataDir } from './paths.ts';
+import { adBlockEnginePath, APP_VERSION, downloadsDirectory, extensionsDirectory, installationRoot, profileDirectory, umbrellaDataDir } from './paths.ts';
 import { checkForUpdates, type UpdateState } from './releases.ts';
 import { MAX_START_PAGE_SHORTCUTS, validateStartPageShortcutUrl, type StartPageShortcut } from './start-page-shortcuts.ts';
 import {
@@ -70,7 +71,6 @@ export type ServiceActionResult = { ok: boolean; message: string };
 
 export type ServiceOptions = {
   engine: EngineInfo;
-  bundledExtensionDirectory: string;
   urls?: string[];
   incognito?: boolean;
 };
@@ -82,8 +82,10 @@ const SUSPENSION_INTERVAL_MS = 60_000;
 
 export class UmbrellaService {
   private readonly engine: EngineInfo;
-  private readonly bundledExtensionDirectory: string;
   private readonly vpn: WireGuardVpnManager;
+  private uiOrigin = '';
+  private filterEngine: LoadedFilterEngine | null | undefined;
+  private adBlockError: string | null = null;
   private readonly discord = new DiscordPresenceController();
   private controller: BrowserController | null = null;
   private updateState: UpdateState;
@@ -93,7 +95,6 @@ export class UmbrellaService {
 
   constructor(options: ServiceOptions) {
     this.engine = options.engine;
-    this.bundledExtensionDirectory = options.bundledExtensionDirectory;
     this.initialUrls = options.urls ?? [];
     this.vpn = new WireGuardVpnManager(umbrellaDataDir());
     this.updateState = {
@@ -109,12 +110,15 @@ export class UmbrellaService {
     loadDatabase();
   }
 
-  /** Directories Chromium loads on start: the bundled extension first. */
-  extensionDirectories(): string[] {
+  /** Where the built interface is served from; set once the IPC port is known. */
+  setUiOrigin(origin: string) {
+    this.uiOrigin = origin.replace(/\/$/, '');
+  }
+
+  /** Only user-installed extensions: Umbrella itself is not an extension. */
+  private userExtensionDirectories(): string[] {
     const db = getDatabase();
-    const userExtensions = db.extensions.filter((extension) => extension.enabled && existsSync(extension.path)).map((extension) => extension.path);
-    const bundled = existsSync(this.bundledExtensionDirectory) ? [this.bundledExtensionDirectory] : [];
-    return [...bundled, ...userExtensions];
+    return db.extensions.filter((extension) => extension.enabled && existsSync(extension.path)).map((extension) => extension.path);
   }
 
   async startBrowser(options: { incognito?: boolean; urls?: string[]; localHtmlUrl?: string | null; extraArgs?: string[] } = {}) {
@@ -122,10 +126,16 @@ export class UmbrellaService {
     this.controller = await BrowserController.launch({
       engine: this.engine,
       profileDirectory: profileDirectory(),
-      extensionDirectories: this.extensionDirectories(),
+      extensionDirectories: this.userExtensionDirectories(),
       downloadsDirectory: downloadsDirectory(),
       incognito: options.incognito ?? false,
       urls: options.urls ?? this.initialUrls,
+      newTabUrl: this.uiOrigin ? `${this.uiOrigin}/ui/newtab.html` : undefined,
+      ownOrigin: this.uiOrigin || undefined,
+      adBlock: {
+        enabled: db.settings.adBlockEnabled,
+        shouldBlock: (input) => this.shouldBlockRequest(input)
+      },
       localHtmlUrl: options.localHtmlUrl ?? null,
       performanceMode: db.settings.performanceModeEnabled,
       theme: db.settings.theme,
@@ -134,7 +144,11 @@ export class UmbrellaService {
       onTabClosed: (tab) => this.rememberClosedTab(tab)
     });
 
-    this.controller.onNavigation((tab) => this.recordVisit(tab));
+    this.controller.onNavigation((tab) => {
+      this.recordVisit(tab);
+      void this.applyStoredPermissions(tab.url);
+    });
+    for (const tab of this.controller.listTabs()) void this.applyStoredPermissions(tab.url);
     this.controller.onStateChange(() => { /* pages poll getState */ });
     this.startSuspensionTimer();
     this.discord.sync({
@@ -150,6 +164,7 @@ export class UmbrellaService {
   async restartBrowser() {
     const controller = this.controller;
     if (!controller) return;
+    this.commitAdBlockTotals();
     await controller.shutdown();
     this.controller = null;
     await this.startBrowser({ urls: [] });
@@ -161,6 +176,7 @@ export class UmbrellaService {
 
   private rememberClosedTab(tab: TabSummary) {
     if (tab.incognito || !tab.url || !/^https?:/i.test(tab.url)) return;
+    if (this.uiOrigin && tab.url.startsWith(this.uiOrigin)) return;
     const db = getDatabase();
     db.lastSession = [{ url: tab.url, title: tab.title }, ...db.lastSession].slice(0, 20);
     saveDatabase();
@@ -169,6 +185,8 @@ export class UmbrellaService {
   private recordVisit(tab: TabSummary) {
     if (tab.incognito) return;
     if (!/^https?:/i.test(tab.url)) return;
+    // Umbrella's own pages are not browsing history.
+    if (this.uiOrigin && tab.url.startsWith(this.uiOrigin)) return;
     const db = getDatabase();
     const previous = db.history[0];
     if (previous && previous.url === tab.url && Date.now() - previous.visitedAt < 5_000) return;
@@ -207,36 +225,131 @@ export class UmbrellaService {
 
   getState(): BridgeState {
     const db = getDatabase();
-    const activeTab = this.controller?.getActiveTab() ?? null;
-    const origin = activeTab?.url && /^https?:/i.test(activeTab.url) ? new URL(activeTab.url).origin : null;
+    const controller = this.controller;
+    const activeTab = controller?.getActiveTab() ?? null;
+    const origin = activeTab?.url && /^https?:/i.test(activeTab.url) && !(this.uiOrigin && activeTab.url.startsWith(this.uiOrigin))
+      ? new URL(activeTab.url).origin
+      : null;
     const excluded = Boolean(origin && db.settings.adBlockExcludedSites.includes(origin));
     const permissions = origin ? db.settings.sitePermissions[origin] ?? {} : {};
+    const stats = controller && activeTab ? controller.adBlockStats(activeTab.id) : { blocked: 0, requests: 0, topDomains: [] };
+    const totals = controller?.adBlockTotals() ?? { blocked: 0, requests: 0 };
+    const engine = this.ensureAdBlockEngine();
     return {
       version: APP_VERSION,
-      engineVersion: this.controller?.browserVersion ?? null,
-      tabs: this.controller?.listTabs() ?? [],
-      activeTabId: this.controller?.getActiveTabId() ?? '',
+      engineVersion: controller?.browserVersion ?? null,
+      tabs: controller?.listTabs() ?? [],
+      activeTabId: controller?.getActiveTabId() ?? '',
       bookmarks: db.bookmarks,
       startPageShortcuts: db.startPageShortcuts,
       history: db.history.slice(0, HISTORY_MIRROR_PAGE_SIZE),
       historyCount: db.history.length,
-      downloads: this.controller?.listDownloads() ?? [],
+      downloads: controller?.listDownloads() ?? [],
       settings: db.settings,
       wallpaperUrl: null,
       extensions: db.extensions,
-      adBlockReady: existsSync(join(this.bundledExtensionDirectory, 'rules', 'adblock.json')),
-      adBlockError: null,
+      adBlockReady: Boolean(engine),
+      adBlockError: this.adBlockError,
       sitePrivacy: {
         origin,
         permissions,
         adBlockEnabled: db.settings.adBlockEnabled,
         adBlockExcluded: excluded,
-        blockedRequestCount: 0,
-        pageRequestCount: 0,
-        blockedTotal: db.adBlockStats.blockedRequests,
-        requestTotal: db.adBlockStats.totalRequests
+        blockedRequestCount: stats.blocked,
+        pageRequestCount: stats.requests,
+        blockedTotal: db.adBlockStats.blockedRequests + totals.blocked,
+        requestTotal: db.adBlockStats.totalRequests + totals.requests
       }
     };
+  }
+
+  private ensureAdBlockEngine(): LoadedFilterEngine | null {
+    if (this.filterEngine !== undefined) return this.filterEngine;
+    try {
+      const path = adBlockEnginePath();
+      if (!existsSync(path)) {
+        this.filterEngine = null;
+        this.adBlockError = 'Liste di filtri non compilate: esegui `npm run adblock:build`.';
+        return null;
+      }
+      this.filterEngine = loadFilterEngine(readFileSync(path));
+      this.adBlockError = null;
+    } catch (error) {
+      this.filterEngine = null;
+      this.adBlockError = error instanceof Error ? error.message : 'Motore di filtri non leggibile.';
+    }
+    return this.filterEngine;
+  }
+
+  /** Called by the controller for every HTTP(S) request the page makes. */
+  private shouldBlockRequest(input: { url: string; sourceUrl: string; resourceType: string }): boolean {
+    const db = getDatabase();
+    if (!db.settings.adBlockEnabled) return false;
+    let pageOrigin: string | null = null;
+    try {
+      if (input.sourceUrl) {
+        const parsed = new URL(input.sourceUrl);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') pageOrigin = parsed.origin;
+      }
+    } catch { /* no page origin */ }
+    if (pageOrigin && db.settings.adBlockExcludedSites.includes(pageOrigin)) return false;
+    const engine = this.ensureAdBlockEngine();
+    if (!engine) return false;
+    return engine.match({ url: input.url, sourceUrl: input.sourceUrl, resourceType: input.resourceType }).blocked;
+  }
+
+  private async applyStoredPermissions(url: string) {
+    if (!this.controller || !url) return;
+    let origin: string;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+      origin = parsed.origin;
+    } catch { return; }
+    const permissions = getDatabase().settings.sitePermissions[origin];
+    if (!permissions) return;
+    for (const [permission, allowed] of Object.entries(permissions)) {
+      if (typeof allowed !== 'boolean') continue;
+      await this.controller.setPermission(origin, permission, allowed).catch(() => false);
+    }
+  }
+
+  private setSitePermission(origin: string, permission: string, allowed: boolean | null) {
+    let normalized: string;
+    try {
+      const parsed = new URL(origin);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+      normalized = parsed.origin;
+    } catch { return false; }
+    const db = getDatabase();
+    const current = (db.settings.sitePermissions[normalized] ?? {}) as Record<string, boolean | undefined>;
+    if (allowed === null) delete current[permission];
+    else current[permission] = allowed;
+    if (Object.keys(current).length === 0) delete db.settings.sitePermissions[normalized];
+    else db.settings.sitePermissions[normalized] = current as (typeof db.settings.sitePermissions)[string];
+    saveDatabase();
+    void this.controller?.setPermission(normalized, permission, allowed);
+    return true;
+  }
+
+  private getAdBlockStats(tabId: string) {
+    const id = tabId || this.controller?.getActiveTabId() || '';
+    return this.controller?.adBlockStats(id) ?? { blocked: 0, requests: 0, topDomains: [] };
+  }
+
+  private async openPanel(section?: string) {
+    if (!this.uiOrigin) return false;
+    const suffix = section ? `#${encodeURIComponent(section)}` : '';
+    return this.openTab(`${this.uiOrigin}/ui/panel.html${suffix}`);
+  }
+
+  private commitAdBlockTotals() {
+    const totals = this.controller?.adBlockTotals();
+    if (!totals) return;
+    const db = getDatabase();
+    db.adBlockStats.blockedRequests += totals.blocked;
+    db.adBlockStats.totalRequests += totals.requests;
+    saveDatabase();
   }
 
   private readWallpaper(): string | null {
@@ -295,6 +408,8 @@ export class UmbrellaService {
       (db.settings as Record<string, unknown>)[key] = value;
     }
     saveDatabase();
+    if ('adBlockEnabled' in patch) void this.controller?.setAdBlockEnabled(db.settings.adBlockEnabled);
+    if ('sitePermissions' in patch) void this.applyStoredPermissions(this.controller?.getActiveTab()?.url ?? '');
     this.discord.sync({
       discordActivityEnabled: db.settings.discordActivityEnabled,
       discordClientId: db.settings.discordClientId
@@ -714,6 +829,13 @@ export class UmbrellaService {
         if (changed) await this.restartBrowser();
         return changed;
       }
+      case 'setSitePermission': return this.setSitePermission(
+        String(params.origin ?? ''),
+        String(params.permission ?? ''),
+        params.allowed === null || params.allowed === undefined ? null : params.allowed === true
+      );
+      case 'getAdBlockStats': return this.getAdBlockStats(String(params.tabId ?? ''));
+      case 'openPanel': return this.openPanel(typeof params.section === 'string' ? params.section : undefined);
       case 'openTab': return this.openTab(String(params.url ?? ''));
       case 'activateTab': return this.controller?.activateTab(String(params.id ?? '')) ?? false;
       case 'closeTab': return this.controller?.closeTab(String(params.id ?? '')) ?? false;
@@ -732,6 +854,7 @@ export class UmbrellaService {
     const tabs = this.controller?.listTabs() ?? [];
     const restorable = tabs.filter((tab) => !tab.incognito && /^https?:/i.test(tab.url)).map((tab) => ({ url: tab.url, title: tab.title }));
     if (restorable.length) db.lastSession = restorable;
+    this.commitAdBlockTotals();
     saveDatabase();
     flushDatabaseSaveSync();
     await this.discord.dispose();

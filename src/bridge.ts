@@ -41,13 +41,13 @@ type RuntimeConfig = { port: number; token: string; version: string; startedAt: 
 let cachedConfig: RuntimeConfig | null | undefined;
 
 /**
- * The shell writes port and token into the extension folder on every launch.
- * Reading it from the package keeps the secret out of URLs and message logs.
+ * The shell serves these pages, so the runtime configuration is a same-origin
+ * JSON document. The token never appears in the URL or in the page markup.
  */
 async function runtimeConfig(): Promise<RuntimeConfig | null> {
   if (cachedConfig !== undefined) return cachedConfig;
   try {
-    const response = await fetch(chrome.runtime.getURL('pages/runtime-config.json'), { cache: 'no-store' });
+    const response = await fetch(new URL('config.json', window.location.href), { cache: 'no-store' });
     const config = await response.json() as RuntimeConfig;
     cachedConfig = config.port > 0 && config.token ? config : null;
   } catch {
@@ -63,7 +63,7 @@ export async function shellAvailable() {
 export async function rpc<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
   const config = await runtimeConfig();
   if (!config) throw new Error('Umbrella non è avviato: apri il browser dall’app Umbrella.');
-  const response = await fetch(`http://127.0.0.1:${config.port}/rpc`, {
+  const response = await fetch('/rpc', {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-umbrella-token': config.token },
     body: JSON.stringify({ method, params }),
@@ -119,22 +119,21 @@ export const shell = {
   removeExtension: (id: string) => rpc<boolean>('removeExtension', { id }),
   getTabMemory: () => rpc<{ totalMb: number; tabs: { id: string; title: string; incognito: boolean; suspended: boolean; memoryMb: number }[] }>('getTabMemory'),
   suspendInactiveTabs: () => rpc<{ suspended: number }>('suspendInactiveTabs').catch(() => ({ suspended: 0 })),
-  openTab: (url: string) => rpc<boolean>('openTab', { url })
+  openTab: (url: string) => rpc<boolean>('openTab', { url }),
+  openPanel: (section?: string) => rpc<boolean>('openPanel', { section })
 };
 
-/** Settings the extension enforces itself through Chrome's own APIs. */
+/** Settings the shell enforces in the browser process. */
 export type AdBlockSettings = { enabled: boolean; excludedOrigins: string[] };
 
 const DEFAULT_ADBLOCK: AdBlockSettings = { enabled: true, excludedOrigins: [] };
 
 export async function getAdBlockSettings(): Promise<AdBlockSettings> {
   try {
-    const stored = await chrome.storage.local.get('adBlock');
-    const value = stored.adBlock as Partial<AdBlockSettings> | undefined;
-    if (!value) return DEFAULT_ADBLOCK;
+    const state = await shell.getState();
     return {
-      enabled: value.enabled !== false,
-      excludedOrigins: Array.isArray(value.excludedOrigins) ? value.excludedOrigins.filter((origin) => typeof origin === 'string') : []
+      enabled: state.settings.adBlockEnabled !== false,
+      excludedOrigins: state.settings.adBlockExcludedSites.filter((origin) => typeof origin === 'string')
     };
   } catch {
     return DEFAULT_ADBLOCK;
@@ -142,54 +141,36 @@ export async function getAdBlockSettings(): Promise<AdBlockSettings> {
 }
 
 export async function setAdBlockSettings(settings: AdBlockSettings) {
-  await chrome.storage.local.set({ adBlock: settings });
-  await chrome.runtime.sendMessage({ type: 'adblock:sync' }).catch(() => null);
+  await shell.updateSettings({
+    adBlockEnabled: settings.enabled,
+    adBlockExcludedSites: settings.excludedOrigins
+  });
 }
 
 export type AdBlockStats = { blocked: number; topDomains: { domain: string; count: number }[] };
 
-/**
- * Counts matched rules for the active tab and resolves their domains from the
- * bundled ruleset, so the panel can show what was blocked.
- */
-export async function adBlockStats(tabId: number): Promise<AdBlockStats> {
+/** Counters are kept by the browser controller for every tab it owns. */
+export async function adBlockStats(tabId: string): Promise<AdBlockStats> {
   try {
-    const [rules, matches] = await Promise.all([
-      // Static rulesets are a top-level list, as Chromium requires.
-      fetch(chrome.runtime.getURL('rules/adblock.json')).then((response) => response.json()) as Promise<{ id: number; condition?: { urlFilter?: string } }[]>,
-      chrome.declarativeNetRequest.getMatchedRules({ tabId })
-    ]);
-    const byRuleId = new Map<number, string>(rules.map((rule) => [rule.id, rule.condition?.urlFilter ?? '']));
-    const counts = new Map<string, number>();
-    let blocked = 0;
-    for (const match of matches.rulesMatchedInfo ?? []) {
-      blocked += 1;
-      const filter = byRuleId.get(match.rule.ruleId) ?? '';
-      const domain = /^\|\|([^/^|*]+)/.exec(filter)?.[1] ?? '';
-      if (domain) counts.set(domain, (counts.get(domain) ?? 0) + 1);
-    }
-    return {
-      blocked,
-      topDomains: [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([domain, count]) => ({ domain, count }))
-    };
+    return await rpc<AdBlockStats>('getAdBlockStats', { tabId });
   } catch {
     return { blocked: 0, topDomains: [] };
   }
 }
 
-export type ActiveTabInfo = { id: number; url: string; origin: string | null; incognito: boolean };
+export type ActiveTabInfo = { id: string; url: string; origin: string | null; incognito: boolean };
 
 export async function activeTab(): Promise<ActiveTabInfo | null> {
   try {
-    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    if (!tab || typeof tab.id !== 'number') return null;
-    const url = tab.url ?? '';
+    const state = await shell.getState();
+    const tab = state.tabs.find((item) => item.id === state.activeTabId);
+    if (!tab) return null;
     let origin: string | null = null;
     try {
-      const parsed = new URL(url);
+      const parsed = new URL(tab.url);
       if (parsed.protocol === 'http:' || parsed.protocol === 'https:') origin = parsed.origin;
     } catch { /* internal page */ }
-    return { id: tab.id, url, origin, incognito: Boolean(tab.incognito) };
+    return { id: tab.id, url: tab.url, origin, incognito: tab.incognito };
   } catch {
     return null;
   }
@@ -198,45 +179,24 @@ export async function activeTab(): Promise<ActiveTabInfo | null> {
 export type SitePermissionName = 'media' | 'geolocation' | 'notifications' | 'clipboard-read' | 'midiSysex';
 
 /**
- * Chrome exposes camera, microphone, location and notifications as content
- * settings. Clipboard and MIDI have no content setting, so they stay with the
- * browser's own permission prompt and the panel explains it.
+ * Chromium stores these per origin and the shell sets them through the
+ * protocol, so camera, microphone, location, notifications, clipboard and
+ * MIDI are all enforced by the browser itself.
  */
 export async function applySitePermission(origin: string, permission: SitePermissionName, allowed: boolean | null) {
-  const setting = allowed === null ? 'ask' : allowed ? 'allow' : 'block';
-  const primaryPattern = `${origin}/*`;
   try {
-    if (permission === 'media') {
-      await Promise.all([
-        chrome.contentSettings.camera.set({ primaryPattern, setting }),
-        chrome.contentSettings.microphone.set({ primaryPattern, setting })
-      ]);
-      return true;
-    }
-    if (permission === 'geolocation') {
-      await chrome.contentSettings.location.set({ primaryPattern, setting });
-      return true;
-    }
-    if (permission === 'notifications') {
-      await chrome.contentSettings.notifications.set({ primaryPattern, setting });
-      return true;
-    }
-    return false;
+    return await rpc<boolean>('setSitePermission', { origin, permission, allowed });
   } catch {
     return false;
   }
 }
 
 export async function openPanel(section?: string) {
-  const url = chrome.runtime.getURL(`pages/panel.html${section ? `#${section}` : ''}`);
   try {
-    const current = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    if (current[0]?.id) {
-      await chrome.tabs.create({ url, index: (current[0].index ?? 0) + 1 });
-      return;
-    }
-  } catch { /* fall through */ }
-  await chrome.tabs.create({ url });
+    return await rpc<boolean>('openPanel', { section });
+  } catch {
+    return false;
+  }
 }
 
 /** VpnPanel still speaks the 0.4.11 API: expose it on the page. */

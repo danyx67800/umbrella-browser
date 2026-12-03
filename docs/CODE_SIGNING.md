@@ -1,8 +1,8 @@
 # Firma del codice
 
 Umbrella 0.4.11 (ungoogled-chromium) viene distribuito come cartella portable:
-`Umbrella.cmd`, la shell `runtime/`, l'estensione `extension/` e il motore
-ungoogled-chromium installato accanto.
+`Umbrella.cmd`, la shell `runtime/`, l'interfaccia compilata `ui/`, il motore di
+filtri `data/` e il motore ungoogled-chromium installato accanto.
 
 Non esiste più un installer NSIS prodotto da `electron-builder`, quindi non
 esiste una firma automatica dell'installer. Restano due punti da conoscere.
@@ -26,5 +26,5 @@ signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f certifi
 ```
 
 La firma va applicata all'eseguibile che gli utenti avviano davvero. La shell
-Node e l'estensione non sono firmabili separatamente: la loro integrità dipende
-dalla cartella distribuita.
+Node, le pagine in `ui/` e il motore di filtri non sono firmabili separatamente:
+la loro integrità dipende dalla cartella distribuita.

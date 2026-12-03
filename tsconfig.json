@@ -21,8 +21,7 @@
     "noUnusedParameters": false,
     "types": [
       "node",
-      "vite/client",
-      "chrome"
+      "vite/client"
     ]
   },
   "include": [

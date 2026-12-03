@@ -1,18 +1,25 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { dirname } from 'node:path';
-import { ipcStatePath, APP_VERSION } from './paths.ts';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer, type Server, type ServerResponse } from 'node:http';
+import { dirname, extname, resolve, sep } from 'node:path';
+import { APP_VERSION, ipcStatePath } from './paths.ts';
 
 /**
- * Extension pages call the shell over loopback HTTP. The endpoint binds to
- * 127.0.0.1 only, checks the extension Origin and requires the random token
- * generated at launch, so another website cannot drive the browser shell.
+ * The shell is also the browser's UI server. Every Umbrella page (new tab,
+ * panel, settings) is served from this loopback origin, so the browser needs
+ * no extension to show Umbrella's interface:
+ *
+ *   GET  /ui/…          built React pages and their assets
+ *   GET  /ui/config.json  RPC port + per-launch token (same-origin only)
+ *   POST /rpc           token-authenticated commands
+ *
+ * The server binds to 127.0.0.1 and rejects any request whose Origin is not
+ * its own, so a website cannot drive the shell or read the token.
  */
 export type IpcHandler = (method: string, params: Record<string, unknown>) => Promise<unknown> | unknown;
 
 export type IpcServerOptions = {
-  allowedOrigin: string;
+  uiRoot: string;
   handler: IpcHandler;
   token?: string;
   port?: number;
@@ -21,6 +28,7 @@ export type IpcServerOptions = {
 export type IpcServer = {
   port: number;
   token: string;
+  origin: string;
   close(): Promise<void>;
 };
 
@@ -33,6 +41,36 @@ export type IpcState = {
 };
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const UI_PREFIX = '/ui/';
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2'
+};
+
+const HTML_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: https:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+  "form-action 'none'"
+].join('; ');
 
 export function readIpcState(path = ipcStatePath()): IpcState | null {
   try {
@@ -59,7 +97,7 @@ export function isProcessAlive(pid: number) {
   }
 }
 
-function readBody(request: IncomingMessage): Promise<string> {
+function readBody(request: import('node:http').IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks: Buffer[] = [];
@@ -77,18 +115,13 @@ function readBody(request: IncomingMessage): Promise<string> {
   });
 }
 
-function sendJson(response: ServerResponse, status: number, payload: unknown, origin: string | null) {
+function sendJson(response: ServerResponse, status: number, payload: unknown) {
   const body = JSON.stringify(payload);
   response.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(body),
     'cache-control': 'no-store',
-    ...(origin ? {
-      'access-control-allow-origin': origin,
-      'access-control-allow-headers': 'content-type, x-umbrella-token',
-      'access-control-allow-methods': 'POST, GET, OPTIONS',
-      'vary': 'origin'
-    } : {})
+    'x-content-type-options': 'nosniff'
   });
   response.end(body);
 }
@@ -97,48 +130,122 @@ function normalizeOrigin(value: string | undefined) {
   return (value ?? '').replace(/\/$/, '');
 }
 
+function serveUiFile(root: string, requestPath: string, response: ServerResponse) {
+  let relative: string;
+  try {
+    relative = decodeURIComponent(requestPath);
+  } catch {
+    sendJson(response, 400, { error: 'Percorso non valido.' });
+    return;
+  }
+  if (!relative || relative.includes('\0')) {
+    sendJson(response, 404, { error: 'Not found' });
+    return;
+  }
+  const base = resolve(root);
+  const target = resolve(base, relative);
+  if (target !== base && !target.startsWith(base + sep)) {
+    sendJson(response, 403, { error: 'Percorso non consentito.' });
+    return;
+  }
+  if (!existsSync(target)) {
+    sendJson(response, 404, { error: 'Not found' });
+    return;
+  }
+  let size = 0;
+  try {
+    const stats = statSync(target);
+    if (!stats.isFile()) {
+      sendJson(response, 404, { error: 'Not found' });
+      return;
+    }
+    size = stats.size;
+  } catch {
+    sendJson(response, 404, { error: 'Not found' });
+    return;
+  }
+  const extension = extname(target).toLowerCase();
+  const mime = MIME_TYPES[extension] ?? 'application/octet-stream';
+  const headers: Record<string, string | number> = {
+    'content-type': mime,
+    'content-length': size,
+    'cache-control': extension === '.html' ? 'no-store' : 'public, max-age=3600',
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    'x-frame-options': 'DENY'
+  };
+  if (mime.startsWith('text/html')) headers['content-security-policy'] = HTML_CSP;
+  response.writeHead(200, headers);
+  response.end(readFileSync(target));
+}
+
 export async function startIpcServer(options: IpcServerOptions): Promise<IpcServer> {
   const token = options.token ?? randomBytes(32).toString('hex');
-  const allowedOrigin = normalizeOrigin(options.allowedOrigin);
+  let port = 0;
+  const origin = () => `http://127.0.0.1:${port}`;
 
   const server: Server = createServer(async (request, response) => {
-    const origin = normalizeOrigin(request.headers.origin as string | undefined);
-    const sameExtension = origin === allowedOrigin;
+    const selfOrigin = origin();
+    const requestOrigin = normalizeOrigin(request.headers.origin as string | undefined);
+    // Same-origin pages send an Origin on POST; the command line client sends
+    // the loopback origin explicitly. No Origin also means a local client.
+    const sameOrigin = !requestOrigin || requestOrigin === selfOrigin;
 
     if (request.method === 'OPTIONS') {
-      if (!sameExtension) return sendJson(response, 403, { error: 'Origin non consentita.' }, null);
-      return sendJson(response, 204, {}, origin);
+      if (!sameOrigin) return sendJson(response, 403, { error: 'Origin non consentita.' });
+      return sendJson(response, 204, {});
     }
 
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
 
     if (url.pathname === '/health') {
-      if (!sameExtension) return sendJson(response, 403, { error: 'Origin non consentita.' }, null);
-      return sendJson(response, 200, { ok: true, version: APP_VERSION }, origin);
+      if (!sameOrigin) return sendJson(response, 403, { error: 'Origin non consentita.' });
+      return sendJson(response, 200, { ok: true, version: APP_VERSION });
     }
 
-    if (url.pathname !== '/rpc') return sendJson(response, 404, { error: 'Not found' }, sameExtension ? origin : null);
-    if (request.method !== 'POST') return sendJson(response, 405, { error: 'Method not allowed' }, sameExtension ? origin : null);
-    if (!sameExtension) return sendJson(response, 403, { error: 'Origin non consentita.' }, null);
-    if (request.headers['x-umbrella-token'] !== token) return sendJson(response, 401, { error: 'Token non valido.' }, origin);
+    if (url.pathname === '/ui/config.json') {
+      // A page from another site must never learn the token: browsers mark
+      // cross-site requests with Sec-Fetch-Site, and the JSON cannot be
+      // executed because of nosniff.
+      const site = String(request.headers['sec-fetch-site'] ?? '');
+      if (!sameOrigin || (site && site !== 'same-origin' && site !== 'none')) {
+        return sendJson(response, 403, { error: 'Accesso consentito solo alle pagine di Umbrella.' });
+      }
+      return sendJson(response, 200, {
+        port,
+        token,
+        version: APP_VERSION,
+        startedAt: Date.now()
+      });
+    }
+
+    if (url.pathname.startsWith(UI_PREFIX)) {
+      if (!sameOrigin) return sendJson(response, 403, { error: 'Origin non consentita.' });
+      return serveUiFile(options.uiRoot, url.pathname.slice(UI_PREFIX.length), response);
+    }
+
+    if (url.pathname !== '/rpc') return sendJson(response, 404, { error: 'Not found' });
+    if (request.method !== 'POST') return sendJson(response, 405, { error: 'Method not allowed' });
+    if (!sameOrigin) return sendJson(response, 403, { error: 'Origin non consentita.' });
+    if (request.headers['x-umbrella-token'] !== token) return sendJson(response, 401, { error: 'Token non valido.' });
 
     try {
       const raw = await readBody(request);
       const payload = JSON.parse(raw || '{}') as { method?: unknown; params?: unknown };
-      if (typeof payload.method !== 'string') return sendJson(response, 400, { error: 'Metodo mancante.' }, origin);
+      if (typeof payload.method !== 'string') return sendJson(response, 400, { error: 'Metodo mancante.' });
       const result = await options.handler(payload.method, (payload.params ?? {}) as Record<string, unknown>);
-      return sendJson(response, 200, { result }, origin);
+      return sendJson(response, 200, { result });
     } catch (error) {
       console.error('[Umbrella] RPC error:', error);
-      return sendJson(response, 500, { error: error instanceof Error ? error.message : 'Errore interno.' }, origin);
+      return sendJson(response, 500, { error: error instanceof Error ? error.message : 'Errore interno.' });
     }
   });
 
-  const port = await new Promise<number>((resolve, reject) => {
+  port = await new Promise<number>((resolvePort, reject) => {
     server.once('error', reject);
     server.listen(options.port ?? 0, '127.0.0.1', () => {
       const address = server.address();
-      if (address && typeof address === 'object') resolve(address.port);
+      if (address && typeof address === 'object') resolvePort(address.port);
       else reject(new Error('Indirizzo IPC non disponibile.'));
     });
   });
@@ -151,12 +258,12 @@ export async function startIpcServer(options: IpcServerOptions): Promise<IpcServ
   return {
     port,
     token,
+    origin: origin(),
     close: async () => {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
       try {
         if (existsSync(statePath) && readIpcState(statePath)?.pid === process.pid) rmSync(statePath, { force: true });
       } catch { /* best effort */ }
     }
   };
 }
-

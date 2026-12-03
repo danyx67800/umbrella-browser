@@ -3,11 +3,19 @@ import { join } from 'node:path';
 import { engineVersionLabel, BrowserController } from './browser.ts';
 import { applyDefaultBrowserRegistration } from './default-browser.ts';
 import { findEngine, type EngineInfo } from './engine.ts';
-import { COMPANION_EXTENSION_ORIGIN } from './extension-identity.ts';
 import { findAssociatedHtmlFileUrl } from './html-file-associations.ts';
-import { writeExtensionRuntimeConfig } from './extension-config.ts';
 import { isProcessAlive, readIpcState, startIpcServer, type IpcServer } from './ipc.ts';
-import { APP_VERSION, bundledEngineCandidates, extensionsDirectory, installationRoot, ipcStatePath, profileDirectory, umbrellaDataDir } from './paths.ts';
+import {
+  adBlockEnginePath,
+  APP_VERSION,
+  bundledEngineCandidates,
+  extensionsDirectory,
+  installationRoot,
+  ipcStatePath,
+  profileDirectory,
+  uiDirectory,
+  umbrellaDataDir
+} from './paths.ts';
 import { UmbrellaService } from './service.ts';
 
 type CliOptions = {
@@ -43,7 +51,7 @@ Opzioni:
   --incognito            avvia una finestra privata
   --headless             avvia il motore senza finestra (diagnostica)
   --register-default     registra Umbrella nelle app predefinite di Windows
-  --diagnose             mostra motore, profilo, estensione e stato IPC
+  --diagnose             mostra motore, profilo, interfaccia e stato IPC
   --version              stampa la versione
   --help                 mostra questo testo
 
@@ -51,8 +59,8 @@ Variabili:
   UMBRELLA_CHROMIUM      percorso di chrome.exe di un build ungoogled-chromium
 `;
 
-function bundledExtensionDirectory() {
-  return join(installationRoot(), 'extension');
+function newTabPage() {
+  return join(uiDirectory(), 'newtab.html');
 }
 
 function resolveEngine(): EngineInfo | null {
@@ -69,21 +77,26 @@ async function forwardToRunningInstance(ipcPort: number, token: string, urls: st
   for (const url of urls) {
     await fetch(`http://127.0.0.1:${ipcPort}/rpc`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-umbrella-token': token, origin: COMPANION_EXTENSION_ORIGIN },
+      headers: {
+        'content-type': 'application/json',
+        'x-umbrella-token': token,
+        origin: `http://127.0.0.1:${ipcPort}`
+      },
       body: JSON.stringify({ method: 'openTab', params: { url } })
     }).catch(() => null);
   }
 }
 
 async function diagnose(engine: EngineInfo | null) {
-  const extension = bundledExtensionDirectory();
   const state = readIpcState(ipcStatePath());
+  const ui = newTabPage();
   console.log(`Umbrella ${APP_VERSION}`);
   console.log(`Motore: ${engine ? engine.binaryPath : 'non trovato'}`);
   if (engine) console.log(`Versione motore: ${await engineVersionLabel(engine)}`);
   console.log(`Profilo Chromium: ${profileDirectory()}`);
   console.log(`Dati Umbrella: ${umbrellaDataDir()}`);
-  console.log(`Estensione companion: ${existsSync(join(extension, 'manifest.json')) ? extension : 'non compilata (npm run build)'}`);
+  console.log(`Interfaccia: ${existsSync(ui) ? join(uiDirectory(), 'newtab.html') : 'non compilata (npm run build)'}`);
+  console.log(`Filtri annunci: ${existsSync(adBlockEnginePath()) ? adBlockEnginePath() : 'non compilati (npm run adblock:build)'}`);
   console.log(`Estensioni aggiuntive: ${extensionsDirectory()}`);
   console.log(`Avvio automatico del motore: ${engine ? 'pronto' : 'configura UMBRELLA_CHROMIUM o esegui npm run engine:install'}`);
   console.log(`Istanza in esecuzione: ${state && isProcessAlive(state.pid) ? `pid ${state.pid} su 127.0.0.1:${state.port}` : 'no'}`);
@@ -114,6 +127,11 @@ export async function main(argv = process.argv.slice(2)) {
     return 1;
   }
 
+  if (!existsSync(newTabPage())) {
+    console.error('Interfaccia non compilata: esegui `npm run build` prima di avviare Umbrella.');
+    return 1;
+  }
+
   const localHtmlUrl = findAssociatedHtmlFileUrl(options.urls);
   const urls = localHtmlUrl
     ? options.urls.filter((url) => findAssociatedHtmlFileUrl([url]) !== localHtmlUrl)
@@ -125,15 +143,8 @@ export async function main(argv = process.argv.slice(2)) {
     return 0;
   }
 
-  const extension = bundledExtensionDirectory();
-  if (!existsSync(join(extension, 'manifest.json'))) {
-    console.error('Estensione companion non compilata: esegui `npm run build` prima di avviare Umbrella.');
-    return 1;
-  }
-
   const service = new UmbrellaService({
     engine,
-    bundledExtensionDirectory: extension,
     urls,
     incognito: options.incognito
   });
@@ -156,11 +167,11 @@ export async function main(argv = process.argv.slice(2)) {
 
   try {
     ipc = await startIpcServer({
-      allowedOrigin: COMPANION_EXTENSION_ORIGIN,
+      uiRoot: uiDirectory(),
       handler: (method, params) => service.handle(method, params)
     });
-    writeExtensionRuntimeConfig(extension, { port: ipc.port, token: ipc.token, version: APP_VERSION, startedAt: Date.now() });
-    console.log(`[Umbrella] shell ${APP_VERSION} in ascolto su 127.0.0.1:${ipc.port}`);
+    service.setUiOrigin(ipc.origin);
+    console.log(`[Umbrella] interfaccia in ascolto su ${ipc.origin}/ui`);
     await service.startBrowser({ incognito: options.incognito, urls, localHtmlUrl, extraArgs });
     const controller: BrowserController | null = service.browser;
     if (!controller) throw new Error('Il browser non si è avviato.');

@@ -181,7 +181,7 @@ const PERMISSIONS: { id: SitePermissionName; label: string }[] = [
 function Privacy({ state }: { state: BridgeState }) {
   const [adblock, setAdblock] = useState<AdBlockSettings | null>(null);
   const [stats, setStats] = useState({ blocked: 0, topDomains: [] as { domain: string; count: number }[] });
-  const [tab, setTab] = useState<{ id: number; origin: string | null; incognito: boolean } | null>(null);
+  const [tab, setTab] = useState<{ id: string; origin: string | null; incognito: boolean } | null>(null);
   const [feedback, setFeedback] = useState('');
 
   const load = useCallback(async () => {
@@ -212,7 +212,7 @@ function Privacy({ state }: { state: BridgeState }) {
           onChange={(value) => void apply({ enabled: value, excludedOrigins: adblock?.excludedOrigins ?? [] })}
         />
         <p className="panel-muted">
-          I filtri poggiano su declarativeNetRequest di Chromium; le regole sono generate dalle liste EasyList ed EasyPrivacy.
+          I filtri sono applicati dal processo che governa il browser, senza estensioni, con le liste EasyList ed EasyPrivacy compilate in locale.
         </p>
         {tab?.incognito && <p className="panel-feedback">Nelle schede private le eccezioni per sito non sono disponibili.</p>}
         {origin && !tab?.incognito && (
@@ -243,13 +243,7 @@ function Privacy({ state }: { state: BridgeState }) {
                 const value = event.target.value;
                 const allowed = value === 'ask' ? null : value === 'allow';
                 const applied = await applySitePermission(origin, permission.id, allowed);
-                await shell.updateSettings({
-                  sitePermissions: {
-                    ...state.settings.sitePermissions,
-                    [origin]: { ...permissions, [permission.id]: allowed === null ? undefined : allowed }
-                  } as BridgeState['settings']['sitePermissions']
-                });
-                setFeedback(applied ? '' : `${permission.label}: Chromium non espone questa impostazione per sito, usa il prompt del browser.`);
+                setFeedback(applied ? '' : `${permission.label}: Chromium non ha accettato questa impostazione, usa il prompt del browser.`);
               }}
             >
               <option value="ask">Chiedi</option>

@@ -2,7 +2,7 @@
   "name": "umbrella-browser",
   "version": "0.4.11",
   "private": true,
-  "description": "Umbrella — a privacy-conscious Windows browser built on ungoogled-chromium, with a companion Manifest V3 extension, custom new tab, integrated ad blocking and WireGuard VPN control.",
+  "description": "Umbrella — a privacy-conscious Windows browser built on ungoogled-chromium, with its interface served by the browser process itself, integrated ad blocking and WireGuard VPN control.",
   "type": "module",
   "main": "runtime/cli.ts",
   "author": "Umbrella",
@@ -13,9 +13,9 @@
   },
   "scripts": {
     "start": "node runtime/cli.ts",
-    "build": "vite build && node runtime/tools/write-extension-config.ts",
+    "build": "vite build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --test runtime/adblock.test.ts runtime/backup.test.ts runtime/bookmarks.test.ts runtime/browser-import.test.ts runtime/crx.test.ts runtime/customization-settings.test.ts runtime/database-recovery.test.ts runtime/default-browser.test.ts runtime/discord-presence.test.ts runtime/download-retention.test.ts runtime/engine.test.ts runtime/external-protocols.test.ts runtime/history-search.test.ts runtime/html-file-associations.test.ts runtime/navigation.test.ts runtime/paths.test.ts runtime/releases.test.ts runtime/start-page-shortcuts.test.ts runtime/tab-suspension.test.ts runtime/vpn.test.ts src/i18n.test.ts src/startup-state.test.ts",
+    "test": "node --test runtime/backup.test.ts runtime/bookmarks.test.ts runtime/browser-import.test.ts runtime/crx.test.ts runtime/customization-settings.test.ts runtime/database-recovery.test.ts runtime/default-browser.test.ts runtime/discord-presence.test.ts runtime/download-retention.test.ts runtime/engine.test.ts runtime/external-protocols.test.ts runtime/history-search.test.ts runtime/html-file-associations.test.ts runtime/navigation.test.ts runtime/paths.test.ts runtime/releases.test.ts runtime/start-page-shortcuts.test.ts runtime/tab-suspension.test.ts runtime/vpn.test.ts src/i18n.test.ts src/startup-state.test.ts",
     "adblock:build": "node runtime/tools/build-adblock.ts",
     "engine:install": "node runtime/tools/fetch-engine.ts",
     "dist": "npm run build && node runtime/tools/package.ts",
@@ -23,6 +23,7 @@
     "diagnose": "node runtime/cli.ts --diagnose"
   },
   "dependencies": {
+    "@ghostery/adblocker": "^2.20.3",
     "@xhayper/discord-rpc": "^1.5.1",
     "lucide-react": "^1.78.0",
     "react": "^19.3.1",
@@ -34,7 +35,6 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
     "typescript": "^7.0.2",
-    "vite": "^8.3.8",
-    "@types/chrome": "^0.0.287"
+    "vite": "^8.3.8"
   }
 }

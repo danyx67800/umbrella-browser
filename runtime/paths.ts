@@ -61,9 +61,19 @@ export function extensionsDirectory() {
   return join(appDataRoot(), 'extensions');
 }
 
-/** Directory that ships next to the executable: portable engine and extension. */
+/** Directory that ships next to the executable: portable engine and UI. */
 export function installationRoot() {
   return join(import.meta.dirname, '..');
+}
+
+/** Built browser interface (new tab, panel, settings). */
+export function uiDirectory() {
+  return join(installationRoot(), 'ui');
+}
+
+/** Serialized EasyList/EasyPrivacy engine compiled by `npm run adblock:build`. */
+export function adBlockEnginePath() {
+  return join(installationRoot(), 'data', 'adblock-engine.bin');
 }
 
 export function bundledEngineCandidates() {

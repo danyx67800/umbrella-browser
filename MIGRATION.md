@@ -14,16 +14,20 @@ finestra privata, ricerca nella pagina) non è più qualcosa che Umbrella disegn
 Quello che Umbrella possiede è il motore, il profilo, le politiche e le sue
 pagine.
 
-Il risultato è un progetto con tre parti:
+Il risultato è un progetto con due parti:
 
 1. **shell** (`runtime/`, Node 24, nessun Electron) — trova e avvia
-   `chrome.exe`, mantiene il profilo, parla DevTools Protocol, espone i servizi
+   `chrome.exe`, mantiene il profilo, parla DevTools Protocol, serve
+   l'interfaccia su loopback, applica i filtri e i permessi, ed espone i servizi
    del prodotto (preferiti, cronologia, download, VPN, Discord, import,
    browser predefinito, aggiornamenti).
-2. **estensione companion** (`extension/`, Manifest V3, ID fisso) — nuova
-   scheda, pannello, impostazioni, blocco annunci e permessi per sito.
-3. **motore** — un build Windows x64 di ungoogled-chromium, non incluso nel
+2. **motore** — un build Windows x64 di ungoogled-chromium, non incluso nel
    repository.
+
+Non c'è alcuna estensione companion: l'interfaccia è compilata in `ui/` e
+servita da `runtime/ipc.ts`, la nuova scheda viene aperta dal controller sulla
+pagina di Umbrella quando Chromium crea `chrome://newtab`, e pannello e
+impostazioni sono pagine dello stesso origin.
 
 ## Cosa è stato rimosso
 
@@ -31,15 +35,16 @@ Il risultato è un progetto con tre parti:
 | --- | --- |
 | `electron/main.ts` (2.985 righe) | `runtime/cli.ts`, `runtime/browser.ts`, `runtime/service.ts` |
 | `electron/preload.ts` | `src/bridge.ts` (RPC loopback) + `runtime/service.ts` |
-| `electron/adblock-session.ts` + `@ghostery/adblocker-electron` | `runtime/adblock.ts` + `extension/rules/adblock.json` (declarativeNetRequest) |
+| `electron/adblock-session.ts` + `@ghostery/adblocker-electron` | `runtime/adblock.ts` + intercettazione richieste in `runtime/browser.ts` |
 | `electron/context-menu.ts`, `popups.ts`, `pending-permissions.ts` | menu, finestre e prompt nativi di Chromium |
 | `electron/extension-popup-bounds.ts` | popup delle estensioni gestiti da Chromium |
 | `electron/keyboard-shortcuts.ts` | scorciatoie native del browser |
 | `electron/tab-workspaces.ts` | gruppi di schede nativi |
 | `electron/user-agent.ts` | user agent nativo del motore |
 | `electron/updates.ts`, `update-assets.ts`, `electron-updater` | `runtime/releases.ts` (release GitHub) |
-| `electron.vite.config.ts`, `electron-builder`, `index.html` della finestra | `vite.config.ts` (pagine dell'estensione) |
+| `electron.vite.config.ts`, `electron-builder`, `index.html` della finestra | `vite.config.ts` (pagine Umbrella in `ui/`) |
 | `src/App.tsx`, `Toolbar.tsx`, `Sidebar.tsx`, `ToolbarPopup.tsx`, `TabMemoryPanel.tsx` | interfaccia nativa di Chromium + `src/pages/panel.tsx` |
+| `extension/` (Manifest V3, service worker, ruleset DNR) | `runtime/ipc.ts` (pagine) + `runtime/adblock.ts` (filtri) |
 
 Il codice puro è stato conservato: `bookmarks`, `browser-import`, `navigation`,
 `history-search`, `tab-suspension`, `start-page-shortcuts`, `customization-settings`,
@@ -51,9 +56,9 @@ l'unica modifica delle importazioni.
 
 | Funzione 0.4.11 | Stato nel fork | Note |
 | --- | --- | --- |
-| Toolbar, striscia schede, sidebar verticale | **Interfaccia nativa** | Le schede e la barra sono quelle di ungoogled-chromium; il pannello Umbrella è un side panel dell'estensione |
+| Toolbar, striscia schede, sidebar verticale | **Interfaccia nativa** | Le schede e la barra sono quelle di ungoogled-chromium; pannello e impostazioni sono pagine Umbrella aperte come schede |
 | Pulsanti finestra personalizzati | **Nativi** | Minimizza/massimizza/chiudi di Chromium |
-| Nuova scheda (orologio, ricerca, accessi rapidi, wallpaper, footer) | **Mantenuta** | `src/components/StartPage.tsx`, invariato |
+| Nuova scheda (orologio, ricerca, accessi rapidi, wallpaper, footer) | **Mantenuta** | `src/components/StartPage.tsx`, invariato; servita su loopback e aperta al posto di `chrome://newtab` |
 | Bang di ricerca | **Mantenuta** | `runtime/navigation.ts`, invariato |
 | Preferiti e cronologia Umbrella | **Mantenuta** | Stesso database, pannello con ricerca/rimozione/export |
 | Preferiti e cronologia nativi del browser | **Aggiunta** | Chromium li offre con le proprie pagine |
@@ -61,13 +66,13 @@ l'unica modifica delle importazioni.
 | Pausa/ripresa di un download | **Non disponibile** | Il protocollo DevTools non espone pause/resume; l'annullamento sì |
 | Scelta della cartella per ogni download | **Adattata** | I download finiscono in `<profilo>/Downloads`; la richiesta per singolo file è un'impostazione di Chromium |
 | Schede private | **Nativa** | `Ctrl+Shift+N`; ogni gruppo privato creato dal pannello usa un browser context isolato |
-| Estensioni Manifest V3 da cartella | **Mantenuta** | `--load-extension` + riavvio automatico del motore |
+| Estensioni Manifest V3 da cartella | **Mantenuta** | `--load-extension` + riavvio automatico del motore; Umbrella stessa non è un'estensione |
 | Installazione dal Chrome Web Store | **Adattata** | Il CRX viene scaricato dalla shell, estratto e caricato come cartella |
-| Blocco annunci e tracker | **Adattata** | `declarativeNetRequest` con 15.000 regole da EasyList/EasyPrivacy; nessuna regola cosmetica |
-| Conteggio richieste bloccate e domini | **Mantenuta** | `getMatchedRules` + indice della ruleset |
-| Eccezioni per sito | **Mantenuta** | Regole `allow` di sessione con priorità alta |
-| Permessi per sito (fotocamera/microfono, posizione, notifiche) | **Mantenuta** | `contentSettings` per origine |
-| Permessi appunti e MIDI | **Adattata** | Nessun `contentSettings` equivalente: restano al prompt di Chromium, dichiarato nel pannello |
+| Blocco annunci e tracker | **Mantenuta** | Motore Ghostery nel processo del browser, `Fetch.requestPaused`; liste EasyList/EasyPrivacy compilate in `data/adblock-engine.bin` |
+| Conteggio richieste bloccate e domini | **Mantenuta** | Contatori per scheda nel controller, totali nel database |
+| Eccezioni per sito | **Mantenuta** | Decise dal motore usando l'origine della pagina |
+| Permessi per sito (fotocamera/microfono, posizione, notifiche) | **Mantenuta** | `Browser.setPermission` per origine, riapplicato a ogni navigazione |
+| Permessi appunti e MIDI | **Mantenuta** | `clipboardReadWrite` e `midiSysex` sono permessi del protocollo |
 | Sospensione schede inattive | **Mantenuta** | Stessa politica; congelamento con `Page.setWebLifecycleState` |
 | VPN WireGuard (import `.conf`, servizio, handshake) | **Mantenuta** | `runtime/vpn.ts`, invariato |
 | Discord Activity | **Mantenuta** | `runtime/discord-presence.ts`, invariato |
@@ -83,11 +88,24 @@ l'unica modifica delle importazioni.
 | Backup locale | **Adattata** | Formato JSON compatibile, con envelope base64 invece della cifratura DPAPI di Electron |
 | Dati in `userData/Umbrella` | **Mantenuta** | Adozione automatica del database Electron al primo avvio |
 
+## Differenze dichiarate
+
+- La nuova scheda e il pannello mostrano l'indirizzo loopback nella barra:
+  Chromium non permette di nascondere l'URL di una pagina HTTP.
+- Il pannello è una scheda, non il side panel nativo di Chromium: quest'ultimo
+  accetta solo contenuti di estensioni.
+- I filtri cosmetici non sono applicati; il blocco è a livello di rete.
+- Ogni richiesta HTTP(S) passa dalla shell: il costo non è stato misurato su
+  pagine molto pesanti.
+
 ## Sicurezza del nuovo modello
 
 - La shell ascolta su `127.0.0.1` con porta casuale e token per avvio; l'unico
-  `Origin` accettato è l'ID fisso dell'estensione companion (chiave pubblica nel
-  manifest). Una pagina web non può raggiungere la RPC.
+  `Origin` accettato è il proprio origin loopback. Una pagina web non può
+  raggiungere la RPC.
+- `/ui/config.json`, che contiene il token, è servito solo a richieste
+  same-origin e nega (`403`) quelle cross-site; le pagine hanno CSP e
+  `frame-ancestors 'none'`.
 - Le pagine web non ricevono privilegi: girano nel processo di rendering di
   Chromium, con la sandbox del browser.
 - Le finestre di dialogo native sono invocate dalla shell tramite PowerShell,
@@ -99,22 +117,23 @@ l'unica modifica delle importazioni.
 ## Verifiche eseguite
 
 - `npm run typecheck` — superato.
-- `npm test` — 84 test superati (inclusi i test storici di importazione,
+- `npm test` — 77 test superati (inclusi i test storici di importazione,
   navigazione, VPN, sospensione, backup e cronologia).
-- `npm run build` — pagine `newtab` e `panel` compilate in `extension/pages`.
-- `npm run adblock:build` — 15.000 regole generate (EasyList 2,0 MB +
-  EasyPrivacy 1,5 MB).
-- `npm run verify:engine` — 12/12 controlli end-to-end su ungoogled-chromium 158:
-  avvio headless, RPC con token, estensione caricata con l'ID atteso, nuova
-  scheda e pannello renderizzati, apertura scheda, navigazione, sospensione,
-  chiusura pulita.
-- `npm start -- --diagnose` — motore, profilo, estensione e stato IPC.
+- `npm run build` — pagine `newtab` e `panel` compilate in `ui/`.
+- `npm run adblock:build` — 137.069 righe di filtro compilate in 5,2 MB
+  (EasyList 2,0 MB + EasyPrivacy 1,5 MB).
+- `npm run verify:engine` — 20/20 controlli end-to-end su ungoogled-chromium 158:
+  avvio headless, token, nuova scheda servita da Umbrella senza estensione,
+  reindirizzamento di `chrome://newtab`, rendering di nuova scheda e pannello,
+  apertura scheda, navigazione, blocco di una richiesta pubblicitaria,
+  permesso per sito, sospensione, chiusura pulita.
+- `npm start -- --diagnose` — motore, profilo, interfaccia, filtri e stato IPC.
 
 ## Verifiche non completate
 
 - Il caricamento è verificato in modalità headless; l'uso in una finestra
-  normale e il pannello laterale di Chromium restano da provare sul PC di
-  destinazione. Il repository non include il motore.
+  normale e il rendering del pannello sul PC di destinazione restano da provare.
+  Il repository non include il motore.
 - L'importazione da profili reali, la VPN con WireGuard installato e la
   selezione di HTTP/HTTPS nelle Impostazioni di Windows restano prove manuali,
   come già nella 0.4.11.

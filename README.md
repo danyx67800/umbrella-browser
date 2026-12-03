@@ -1,6 +1,6 @@
 # UMBRELLA
 
-**Umbrella 0.4.11** è un browser desktop Windows basato su **ungoogled-chromium**. Non usa più Electron: il motore è un build reale di ungoogled-chromium, avviato e controllato da un processo shell Node.js tramite il DevTools Protocol, mentre l'interfaccia Umbrella (nuova scheda, pannello, impostazioni, privacy, VPN) vive in un'estensione Manifest V3 caricata dal browser.
+**Umbrella 0.4.11** è un browser desktop Windows basato su **ungoogled-chromium**. Non usa Electron e **non usa un'estensione**: è un processo shell Node.js che avvia un motore ungoogled-chromium reale, ne serve l'interfaccia (nuova scheda, pannello, impostazioni, privacy, VPN) su un'origine loopback e ne governa le funzioni tramite il DevTools Protocol.
 
 Il numero di versione resta **0.4.11** e le funzioni del prodotto restano le stesse; cambia il modo in cui sono realizzate. Il confronto puntuale è in [MIGRATION.md](MIGRATION.md).
 
@@ -12,35 +12,39 @@ Umbrella.cmd / npm start
         ├── runtime/            shell Node 24 (nessun Electron)
         │     ├─ cli.ts         argomenti, istanza singola, ciclo di vita
         │     ├─ engine.ts      trova e avvia chrome.exe (ungoogled-chromium)
-        │     ├─ browser.ts     schede, navigazione, sospensione, download (CDP)
-        │     ├─ service.ts     stato, preferiti, cronologia, VPN, Discord, import
-        │     ├─ adblock.ts     compilazione delle liste in regole DNR
+        │     ├─ browser.ts     schede, navigazione, sospensione, download, richieste (CDP)
+        │     ├─ service.ts     stato, preferiti, cronologia, VPN, Discord, import, filtri
+        │     ├─ adblock.ts     motore EasyList/EasyPrivacy nel processo del browser
+        │     ├─ ipc.ts         server loopback: pagine UI + RPC con token
         │     ├─ dialogs.ts     finestre native Windows (file, cartelle, salvataggio)
         │     ├─ default-browser.ts  registrazione nelle app predefinite
-        │     └─ ipc.ts         RPC su 127.0.0.1 con token per l'estensione
+        │     └─ tools/         build filtri, download motore, verifica, packaging
         │
-        ├── extension/          companion Manifest V3 (ID fisso)
-        │     ├─ background.js  blocco annunci, eccezioni per sito, pannello laterale
-        │     ├─ pages/         nuova scheda e pannello (React compilato)
-        │     └─ rules/         ruleset declarativeNetRequest da EasyList/EasyPrivacy
+        ├── ui/                 interfaccia React compilata, servita da runtime/ipc.ts
+        │     ├─ newtab.html    nuova scheda (StartPage 0.4.11)
+        │     └─ panel.html     pannello e impostazioni
         │
+        ├── data/               adblock-engine.bin (liste compilate in locale)
         └── chrome.exe          build ungoogled-chromium (non incluso nel repo)
 ```
 
 Il profilo Chromium vive in `%LOCALAPPDATA%\Umbrella\profile`; i dati Umbrella (preferiti, cronologia, impostazioni, wallpaper, profili VPN) in `%LOCALAPPDATA%\Umbrella\data`. Il database della 0.4.x Electron viene adottato automaticamente al primo avvio, senza modificare l'originale.
 
+La shell parte, apre il server loopback e solo dopo avvia il browser. Quando Chromium crea una nuova scheda (`chrome://newtab`), il controller la porta sulla pagina servita da Umbrella: la nuova scheda è quindi quella di sempre, senza estensione. Il pannello e le impostazioni sono pagine dello stesso origin, aperte dal browser come schede normali.
+
 ## Requisiti
 
 - Windows 10/11 x64.
 - Node.js 24.
-- Un build Windows x64 di **ungoogled-chromium** (cartella `chrome-win`.
+- Un build Windows x64 di **ungoogled-chromium** (cartella `chrome-win`).
 
 ## Avvio
 
 ```bash
 npm install
 npm run build
-npm run engine:install     # scarica ungoogled-chromium portable nella cartella dati
+npm run adblock:build     # compila EasyList + EasyPrivacy in data/
+npm run engine:install    # scarica ungoogled-chromium portable nella cartella dati
 npm start
 ```
 
@@ -66,10 +70,10 @@ npm run verify:engine   # avvio headless del motore reale, senza toccare il prof
 ## Funzioni
 
 ### Nuova scheda
-Pagina dell'estensione con orologio, ricerca DuckDuckGo, accessi rapidi indipendenti dai preferiti, wallpaper personalizzabile e testo in fondo. I bang (`!yt`, `!g`, `!wiki`, `!r`, `!gh`, `!amazon`, `!bing`, `!maps`) continuano a funzionare; i bang sconosciuti passano a DuckDuckGo. Il codice di risoluzione è lo stesso modulo `runtime/navigation.ts` della 0.4.11.
+La pagina 0.4.11, invariata: orologio, ricerca DuckDuckGo, accessi rapidi indipendenti dai preferiti, wallpaper personalizzabile e testo in fondo. I bang (`!yt`, `!g`, `!wiki`, `!r`, `!gh`, `!amazon`, `!bing`, `!maps`) continuano a funzionare; i bang sconosciuti passano a DuckDuckGo. Il codice di risoluzione è lo stesso modulo `runtime/navigation.ts`. La pagina è servita da Umbrella su `127.0.0.1`, quindi l'indirizzo visibile nella barra è quello locale.
 
 ### Schede, finestre e navigazione
-Sono quelle native di ungoogled-chromium: striscia schede, menu contestuale delle schede, gruppo di schede, ricerca nella pagina, stampa, scorciatoie (`Ctrl+T`, `Ctrl+W`, `Ctrl+Shift+T`, `Ctrl+Tab`, `Ctrl+L`, `Ctrl+R`, `Ctrl+F`, `Ctrl+Shift+N` per la finestra privata). La shell resta allineata alle schede via `Target.*` del DevTools Protocol.
+Sono quelle native di ungoogled-chromium: striscia schede, menu contestuale, gruppi di schede, ricerca nella pagina, stampa, scorciatoie (`Ctrl+T`, `Ctrl+W`, `Ctrl+Shift+T`, `Ctrl+Tab`, `Ctrl+L`, `Ctrl+R`, `Ctrl+F`, `Ctrl+Shift+N` per la finestra privata). La shell resta allineata alle schede via `Target.*` del DevTools Protocol.
 
 ### Sospensione delle schede inattive
 La politica è la stessa (`runtime/tab-suspension.ts`: schede attive, private, in caricamento o con audio escluse). La shell congela le schede inattive con `Page.setWebLifecycleState` dopo il tempo scelto in **Privacy → Prestazioni** (mai, 5, 15, 30, 60 minuti; 30 di default) e le riattiva alla selezione.
@@ -78,13 +82,13 @@ La politica è la stessa (`runtime/tab-suspension.ts`: schede attive, private, i
 Preferiti e cronologia restano l'archivio Umbrella, visibile nel pannello, con ricerca, rimozione, svuotamento, importazione/esportazione HTML e backup. I preferiti e la cronologia nativi di Chromium restano disponibili dalle sue pagine. I download sono tracciati via `Browser.downloadWillBegin`/`downloadProgress` e compaiono nel pannello con dimensione, stato e azioni (apri, mostra nel file system, annulla).
 
 ### Blocco annunci e tracker
-`declarativeNetRequest` di Chromium, con una ruleset compilata a partire da **EasyList** ed **EasyPrivacy** (`npm run adblock:build`, 15.000 regole). Dal pannello Privacy puoi disattivare la protezione per tutto il browser o solo per l'origine corrente: le eccezioni diventano regole `allow` di sessione con priorità alta. Il conteggio delle richieste bloccate e i domini principali sono letti con `declarativeNetRequest.getMatchedRules`. Le regole cosmetiche (nascondere elementi nella pagina) non sono incluse: servirebbe un content script separato.
+Il motore di filtri (**Ghostery**, lo stesso della 0.4.11 Electron) gira **nel processo che governa il browser**. `npm run adblock:build` compila EasyList ed EasyPrivacy in `data/adblock-engine.bin` (137.069 righe, circa 5 MB); all'avvio la shell lo deserializza e intercetta le richieste HTTP(S) con `Fetch.requestPaused`, decidendo blocco o proseguimento. Dal pannello Privacy puoi disattivare la protezione per tutto il browser o per l'origine corrente. I conteggi per scheda e i domini principali sono tenuti dal controller; i totali finiscono nel database. Le regole cosmetiche (nascondere elementi nella pagina) non sono applicate: richiederebbero iniezione di CSS e non fanno parte di questa integrazione.
 
 ### Privacy per sito
-Fotocamera/microfono, posizione e notifiche usano `contentSettings` per origine (Chiedi/Consenti/Blocca), con le stesse scelte conservate nel database Umbrella. Lettura appunti e MIDI non hanno un equivalente in `contentSettings`: restano al prompt nativo di Chromium e il pannello lo dichiara. Nelle schede private le eccezioni per sito non si applicano.
+Fotocamera/microfono, posizione, notifiche, lettura appunti e MIDI usano il **permesso nativo di Chromium** per origine (`Browser.setPermission`, Chiedi/Consenti/Blocca). Le scelte sono conservate nel database Umbrella e riapplicate a ogni navigazione dell'origine. Nelle schede private le eccezioni per sito non si applicano.
 
 ### Estensioni
-L'estensione companion è sempre caricata. Puoi aggiungere altre estensioni Manifest V3 da cartella o dal Chrome Web Store (il CRX viene scaricato dal browser, estratto e caricato come cartella); l'aggiunta richiede il riavvio del motore, che la shell esegue da sola. Le estensioni girano con le API Chrome, quindi con più superfici di quelle disponibili in Electron.
+Umbrella non ne ha bisogno, ma puoi aggiungere estensioni Manifest V3 da cartella o dal Chrome Web Store (il CRX viene scaricato dalla shell, estratto e caricato come cartella); l'aggiunta richiede il riavvio del motore, che la shell esegue da sola.
 
 ### VPN WireGuard
 Invariata: pannello VPN, importazione `.conf`, gestione del servizio WireGuard, verifica dell'handshake e avviso sulle route IPv4/IPv6. Richiede il client ufficiale WireGuard e i privilegi di amministratore al momento della connessione. Nessun server Umbrella: il profilo arriva dal provider. Dettagli in [VPN_SETUP.md](VPN_SETUP.md).
@@ -101,16 +105,24 @@ La shell registra in `HKCU` i ProgID `UmbrellaURL`/`UmbrellaHTML`, le associazio
 ### Aggiornamenti
 Controllo della release GitHub del fork con confronto di versione; l'aggiornamento della cartella portable resta manuale, coerente con la versione portable 0.4.11. Su Windows l'eseguibile non è firmato digitalmente.
 
+## Cosa cambia nell'uso
+
+- La nuova scheda e il pannello sono pagine servite da Umbrella: l'indirizzo `http://127.0.0.1:<porta>/ui/...` è visibile nella barra, come per qualunque pagina locale.
+- Il pannello non è il side panel di Chromium: si apre come scheda accanto a quella corrente. Un side panel personalizzato richiederebbe un'estensione o un fork del motore.
+- L'intercettazione delle richieste aggiunge un passaggio nella shell per ogni richiesta HTTP(S). Nei test headless le pagine si caricano normalmente; il costo su pagine molto pesanti non è stato misurato.
+- I filtri cosmetici non sono inclusi (solo blocco di rete).
+
 ## Struttura del progetto
 
 | Percorso | Contenuto |
 | --- | --- |
-| `runtime/` | shell Node, motore, CDP, servizi, utilità pure |
-| `extension/` | manifest MV3, service worker, ruleset, pagine compilate |
+| `runtime/` | shell Node, motore, CDP, servizi, filtri, server UI/RPC, utilità pure |
+| `ui/` | interfaccia compilata da `npm run build` (non versionata) |
+| `data/` | motore di filtri compilato (non versionato) |
 | `src/pages/` | viste React (nuova scheda, pannello) |
 | `src/components/` | componenti riusati dalla 0.4.11 (StartPage, VpnPanel, ColorPicker, LanguageSelect) |
-| `runtime/*.test.ts`, `src/*.test.ts` | 84 test (`node --test`) |
-| `runtime/tools/` | build della ruleset, download del motore, packaging |
+| `runtime/*.test.ts`, `src/*.test.ts` | 77 test (`node --test`) |
+| `runtime/tools/` | build dei filtri, download del motore, verifica, packaging |
 
 ## Dati e persistenza
 
@@ -121,14 +133,15 @@ Controllo della release GitHub del fork con confronto di versione; l'aggiornamen
 
 ## Note sulla sicurezza
 
-La shell ascolta solo su `127.0.0.1`, richiede il token generato a ogni avvio e accetta come `Origin` unicamente l'ID fisso dell'estensione companion. Le pagine web non possono chiamare la RPC. I file di configurazione WireGuard sono scritti con permessi `0600`. L'importazione legge copie temporanee dei database e non tocca i profili originali. Vedi [SECURITY.md](SECURITY.md).
+La shell ascolta solo su `127.0.0.1`, richiede il token generato a ogni avvio e accetta come `Origin` solo il proprio origin loopback. Le pagine UI sono servite con CSP e `frame-ancestors 'none'`; il token è leggibile solo dalla stessa origine (`/ui/config.json` rifiuta le richieste cross-site). Le pagine web non possono chiamare la RPC. I file di configurazione WireGuard sono scritti con permessi `0600`. L'importazione legge copie temporanee dei database e non tocca i profili originali. Vedi [SECURITY.md](SECURITY.md).
 
 ## Verifiche
 
 - `npm run typecheck`: superato.
-- `npm test`: 84 test superati.
-- `npm run build`: pagine dell'estensione compilate.
-- `npm run adblock:build`: 15.000 regole generate da EasyList + EasyPrivacy.
-- `npm start -- --diagnose`: rilevamento del motore, del profilo e dell'estensione.
+- `npm test`: 77 test superati.
+- `npm run build`: pagine `newtab` e `panel` compilate in `ui/`.
+- `npm run adblock:build`: 137.069 righe di filtro compilate in 5,2 MB.
+- `npm run verify:engine`: 20/20 controlli end-to-end sul motore reale, senza estensione.
+- `npm start -- --diagnose`: motore, profilo, interfaccia, filtri e stato IPC.
 
 Le prove che richiedono un PC Windows con ungoogled-chromium installato sono descritte in [BUILD_STATUS.md](BUILD_STATUS.md).
