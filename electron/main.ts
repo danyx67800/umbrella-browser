@@ -6,7 +6,7 @@ import {
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -2125,8 +2125,6 @@ registerAppIpcHandler('tabs:memory', () => {
   }).sort((a, b) => b.memoryMb - a.memoryMb);
   return { totalMb: rows.reduce((sum, row) => sum + row.memoryMb, 0), tabs: rows };
 });
-
-const vpnProfilesDirectory = () => join(getDataDirectory(), 'vpn', 'profiles');
 
 registerAppIpcHandler('backup:export', async (event) => {
   if (event.sender !== mainWindow?.webContents || !mainWindow || mainWindow.isDestroyed()) {
