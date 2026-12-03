@@ -115,6 +115,7 @@ Umbrella include un pannello per gestire un tunnel WireGuard reale tramite il cl
 - L'interfaccia distingue il servizio e l'adattatore WireGuard attivi da una connessione verificata: lo stato confermato richiede un handshake recente del peer. Se l'adattatore è attivo ma l'handshake manca, il pannello mostra un avviso e mantiene disponibile la disconnessione.
 - La configurazione del profilo viene archiviata cifrata tramite la protezione del sistema Windows (`safeStorage`/DPAPI). I profili delle versioni precedenti vengono migrati quando la cifratura è disponibile; la copia originale viene rimossa solo dopo la verifica della copia cifrata.
 - Per avviare il servizio WireGuard, Umbrella crea un file di lavoro `.conf` nella directory `vpn/active`. Contiene temporaneamente la chiave privata ed è rimosso quando la VPN viene disconnessa; non condividere né copiare questa cartella.
+- Se Umbrella viene chiuso in modo anomalo, al successivo controllo VPN il file temporaneo viene eliminato solo quando Windows conferma che il servizio WireGuard è fermo. Se lo stato del servizio non è verificabile, il file viene conservato per evitare di interrompere un tunnel ancora attivo.
 - Non è incluso un Kill Switch dedicato. Se il profilo non instrada IPv4 e IPv6, il pannello mostra un avviso: controlla la configurazione prima di navigare.
 
 Procedura dettagliata: [VPN_SETUP.md](VPN_SETUP.md).
