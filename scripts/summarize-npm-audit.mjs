@@ -78,23 +78,32 @@ if (!audit) {
     const runtimeAudit = runNpm(['audit', '--omit=dev', '--json']);
     let runtimeReport;
     try {
+      if (runtimeAudit.error) throw runtimeAudit.error;
       runtimeReport = JSON.parse((runtimeAudit.stdout ?? '').trim());
       writeFileSync('npm-audit-runtime.json', `${JSON.stringify(runtimeReport, null, 2)}\n`, 'utf8');
-      const runtimeSummary = runtimeReport.metadata?.vulnerabilities ?? {};
+      const runtimeSummary = runtimeReport.metadata?.vulnerabilities;
+      if (!runtimeSummary || !Number.isInteger(runtimeSummary.total)) {
+        throw new Error('npm audit did not return runtime vulnerability metadata.');
+      }
       console.log(
-        `Runtime-only npm audit: ${runtimeSummary.total ?? 0} total ` +
+        `Runtime-only npm audit: ${runtimeSummary.total} total ` +
         `(critical ${runtimeSummary.critical ?? 0}, high ${runtimeSummary.high ?? 0}, ` +
         `moderate ${runtimeSummary.moderate ?? 0}, low ${runtimeSummary.low ?? 0})`
       );
       for (const [name, vulnerability] of Object.entries(runtimeReport.vulnerabilities ?? {})) {
         console.log(`- runtime [${vulnerability.severity}] ${name}: ${vulnerability.range ?? 'affected range unavailable'}`);
       }
-      if ((runtimeSummary.total ?? 0) > 0) {
+      if (runtimeAudit.status !== 0) {
+        console.error('The production/runtime dependency audit did not complete successfully.');
+        if (runtimeAudit.stderr) console.error(runtimeAudit.stderr.trim());
+        process.exitCode = 1;
+      }
+      if (runtimeSummary.total > 0) {
         console.error('Production/runtime dependencies contain known advisories. Fix them before accepting this build.');
         process.exitCode = 1;
       }
-    } catch {
-      console.error('Unable to generate the runtime-only npm audit report.');
+    } catch (error) {
+      console.error('Unable to generate a complete runtime-only npm audit report:', error instanceof Error ? error.message : error);
       if (runtimeAudit.stderr) console.error(runtimeAudit.stderr.trim());
       process.exitCode = 1;
     }
