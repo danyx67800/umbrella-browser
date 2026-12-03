@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { protectWireGuardConfig, unprotectWireGuardConfig } from './wireguard-dpapi.ts';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { protectWireGuardConfig, unprotectWireGuardConfig, writeWireGuardDpapiConfig } from './wireguard-dpapi.ts';
 
 test('creates a WireGuard-compatible machine-scoped .conf.dpapi blob', { skip: process.platform !== 'win32' }, async () => {
   const config = [
@@ -30,4 +33,47 @@ test('rejects invalid data and invalid tunnel names before launching PowerShell'
   await assert.rejects(protectWireGuardConfig('', 'UmbrellaVPN'), /vuota|limite/);
   await assert.rejects(protectWireGuardConfig('[Interface]', '../UmbrellaVPN'), /Nome del tunnel/);
   await assert.rejects(unprotectWireGuardConfig(Buffer.alloc(2), 'UmbrellaVPN'), /non è valido/);
+});
+
+test('writes only a round-trip-verified protected tunnel config', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'umbrella-wireguard-dpapi-'));
+  const config = '[Interface]\\nPrivateKey = never-write-this-in-plaintext';
+  const file = join(root, 'UmbrellaVPN.conf.dpapi');
+  const protector = {
+    protect: async (plain: string, name: string) => Buffer.from(`${name}: ${Buffer.from(plain, 'utf8').toString('base64')}`, 'utf8'),
+    unprotect: async (encrypted: Buffer, name: string) => {
+      const prefix = `${name}: `;
+      const value = encrypted.toString('utf8');
+      if (!value.startsWith(prefix)) throw new Error('description mismatch');
+      return Buffer.from(value.slice(prefix.length), 'base64').toString('utf8');
+    }
+  };
+
+  try {
+    await writeWireGuardDpapiConfig(file, config, 'UmbrellaVPN', protector);
+    const saved = await readFile(file);
+    assert.equal(saved.toString('utf8').includes('PrivateKey'), false);
+    assert.equal(await protector.unprotect(saved, 'UmbrellaVPN'), config);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('does not write a tunnel config when protected round-trip verification fails', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'umbrella-wireguard-dpapi-invalid-'));
+  const file = join(root, 'UmbrellaVPN.conf.dpapi');
+  const protector = {
+    protect: async () => Buffer.from('not-a-valid-config'),
+    unprotect: async () => '[Interface]\\nPrivateKey = different'
+  };
+
+  try {
+    await assert.rejects(
+      writeWireGuardDpapiConfig(file, '[Interface]\\nPrivateKey = original', 'UmbrellaVPN', protector),
+      /Verifica del file DPAPI/
+    );
+    await assert.rejects(readFile(file));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
