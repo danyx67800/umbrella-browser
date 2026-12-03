@@ -10,7 +10,8 @@ import {
   hasRecentWireGuardHandshake,
   parseLatestHandshake,
   parseWireGuardConfig,
-  parseWireGuardServiceRunning
+  parseWireGuardServiceRunning,
+  parseWireGuardServiceState
 } from './vpn.ts';
 
 const validConfig = `# Generated WireGuard profile
@@ -67,6 +68,10 @@ test('parses WireGuard Windows service state and peer handshake timestamps', () 
   assert.equal(parseWireGuardServiceRunning('NOME_SERVIZIO : WireGuardTunnel$UmbrellaVPN\r\n        STATO                  : 4  RUNNING \r\n                                (STOPPABLE, NOT_PAUSABLE, ACCEPTS_SHUTDOWN)'), true);
   assert.equal(parseWireGuardServiceRunning('STATO : 1  STOPPED'), false);
   assert.equal(parseWireGuardServiceRunning('STATE : 1 STOPPED'), false);
+  assert.equal(parseWireGuardServiceState('STATO : 1  STOPPED'), false);
+  assert.equal(parseWireGuardServiceState('STATE : 4  RUNNING'), true);
+  assert.equal(parseWireGuardServiceState('output incompleto'), null);
+  assert.equal(parseWireGuardServiceState('errore generico'), null);
   assert.equal(parseLatestHandshake('peer-key\t1760000000\r\n'), 1760000000);
   assert.equal(parseLatestHandshake('peer-key\t0\r\n'), 0);
 });
