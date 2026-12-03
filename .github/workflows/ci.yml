@@ -29,7 +29,6 @@ jobs:
       - run: npm test
       - name: Generate dependency audit report
         run: npm run audit:ci
-        continue-on-error: true
       - run: npm run dist
       - name: Upload Windows packages
         uses: actions/upload-artifact@v4
