@@ -33,5 +33,6 @@ jobs:
           path: |
             release/*
             npm-audit.json
+            npm-audit-runtime.json
           if-no-files-found: error
           retention-days: 14
