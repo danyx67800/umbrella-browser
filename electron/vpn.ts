@@ -364,7 +364,9 @@ export class WireGuardVpnManager {
         const config = await this.resolveStoredProfileConfig(id);
         if (stored.id !== id || typeof stored.name !== 'string' || typeof stored.endpoint !== 'string') continue;
         profiles.push({ ...stored, ...config });
-      } catch { /* ignore incomplete/corrupt profile metadata; original files are preserved */ }
+      } catch {
+        this.profileStorageWarning ??= 'Uno o più profili VPN non sono leggibili. Verifica i file di configurazione o importa nuovamente il profilo dopo averne fatto una copia sicura.';
+      }
     }
     return profiles.sort((a, b) => b.createdAt - a.createdAt);
   }
