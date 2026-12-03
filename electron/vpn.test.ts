@@ -63,12 +63,12 @@ test('detects a country from an imported configuration name or endpoint', () => 
 });
 
 test('parses WireGuard Windows service state and peer handshake timestamps', () => {
-  assert.equal(parseWireGuardServiceRunning('SERVICE_NAME: WireGuardTunnel$UmbrellaVPN\\r\\n        STATE              : 4  RUNNING'), true);
-  assert.equal(parseWireGuardServiceRunning('NOME_SERVIZIO : WireGuardTunnel$UmbrellaVPN\\r\\n        STATO                  : 4  RUNNING \\r\\n                                (STOPPABLE, NOT_PAUSABLE, ACCEPTS_SHUTDOWN)'), true);
+  assert.equal(parseWireGuardServiceRunning('SERVICE_NAME: WireGuardTunnel$UmbrellaVPN\r\n        STATE              : 4  RUNNING'), true);
+  assert.equal(parseWireGuardServiceRunning('NOME_SERVIZIO : WireGuardTunnel$UmbrellaVPN\r\n        STATO                  : 4  RUNNING \r\n                                (STOPPABLE, NOT_PAUSABLE, ACCEPTS_SHUTDOWN)'), true);
   assert.equal(parseWireGuardServiceRunning('STATO : 1  STOPPED'), false);
   assert.equal(parseWireGuardServiceRunning('STATE : 1 STOPPED'), false);
-  assert.equal(parseLatestHandshake('peer-key\\t1760000000\\r\\n'), 1760000000);
-  assert.equal(parseLatestHandshake('peer-key\\t0\\r\\n'), 0);
+  assert.equal(parseLatestHandshake('peer-key\t1760000000\r\n'), 1760000000);
+  assert.equal(parseLatestHandshake('peer-key\t0\r\n'), 0);
 });
 
 test('rejects configuration command hooks and unknown options rather than executing them', () => {
@@ -78,7 +78,7 @@ test('rejects configuration command hooks and unknown options rather than execut
 
 test('rejects a malformed pre-shared key and duplicate peer sections', () => {
   assert.throws(() => parseWireGuardConfig(validConfig.replace('PersistentKeepalive = 25', 'PresharedKey = invalid')), /precondivisa/);
-  assert.throws(() => parseWireGuardConfig(`${validConfig}\\n[Peer]\\nPublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\\nAllowedIPs = 10.0.0.0/8\\nEndpoint = second.example:51820\\n`), /un solo server peer/);
+  assert.throws(() => parseWireGuardConfig(`${validConfig}\n[Peer]\nPublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAllowedIPs = 10.0.0.0/8\nEndpoint = second.example:51820\n`), /un solo server peer/);
 });
 
 test('accepts only recent, non-future WireGuard handshakes', () => {
