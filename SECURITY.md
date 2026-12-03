@@ -1,4 +1,4 @@
-# Note di sicurezza — UMBRELLA 0.4.6
+# Note di sicurezza — Umbrella 0.5.0 (in sviluppo)
 
 ## Protezioni e isolamento
 
@@ -8,6 +8,13 @@
 - Le sessioni private usano partizioni in memoria; i download privati sono visibili solo in modalità privata e la sessione viene svuotata dopo la chiusura della scheda e il completamento degli eventuali download.
 - Le estensioni richiedono conferma dell'utente e possono essere caricate solo da cartelle estratte Manifest V3 nella sessione persistente normale. Installare solo estensioni attendibili.
 - Il blocco annunci usa liste di filtri scaricate e conservate in cache locale; al primo avvio necessita di rete e, se non esiste una cache valida, la protezione può non essere disponibile.
+
+## IPC e finestre renderer
+
+- Le richieste IPC sono accettate solo dalla finestra Umbrella principale o dai canali esplicitamente autorizzati del popup toolbar.
+- Il frame mittente deve essere il frame principale e l'URL deve corrispondere al documento renderer locale (o all'esatto documento del server Vite configurato in sviluppo).
+- La navigazione del renderer principale e del popup verso documenti esterni viene bloccata. Le schede web remote non condividono il preload dell'interfaccia.
+- Il popup toolbar può usare solo un insieme ristretto di canali IPC; l'aggiornamento delle impostazioni dal popup è limitato all'interruttore AdBlock.
 
 ## Importazione dati da browser
 
@@ -30,7 +37,8 @@
 
 - Il renderer non può scegliere liberamente percorsi o avviare processi: importa profili tramite dialogo nativo e invoca azioni IPC controllate dal processo principale.
 - La configurazione è limitata a direttive WireGuard dichiarative; direttive personalizzate come `PostUp` e `PostDown` vengono rifiutate.
-- Il file WireGuard contiene una chiave privata e viene memorizzato localmente nella directory dati dell'app. Trattalo come una credenziale: non condividerlo e rimuovi il profilo quando non serve più.
+- I profili WireGuard archiviati da Umbrella sono cifrati tramite `safeStorage` e la protezione Windows DPAPI. I profili legacy in chiaro vengono migrati solo dopo verifica della copia cifrata; se la cifratura non è disponibile, Umbrella conserva la copia legacy e avvisa l'utente, ma non importa nuovi profili.
+- Per installare il servizio WireGuard viene creato un file di lavoro `.conf` in `vpn/active`. Questo file contiene temporaneamente la chiave privata finché il tunnel è attivo; viene rimosso alla disconnessione. La protezione di questa copia temporanea e la pulizia dopo arresti anomali restano aspetti da verificare in un test Windows reale.
 - Attivazione e disattivazione invocano il client ufficiale WireGuard con elevazione amministrativa di Windows. Le route effettive dipendono dal profilo importato.
 - La presenza del servizio non basta per dichiarare la VPN connessa: Umbrella richiede un handshake WireGuard recente. L'IP pubblico è consultato tramite un endpoint esterno solo dopo l'handshake.
 - Non è implementato un Kill Switch dedicato; la funzionalità non deve essere descritta come protezione garantita contro la perdita del tunnel.
