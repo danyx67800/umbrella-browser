@@ -16,7 +16,8 @@ You can import more than one profile and select among the profiles stored on the
 
 - This is a real WireGuard tunnel managed by the official WireGuard for Windows client. It is an **operating-system VPN**: a full-tunnel profile routes Windows network traffic, not only traffic from Umbrella.
 - Connecting or disconnecting requires administrator approval through the standard Windows elevation prompt.
-- The imported `.conf` contains a private key. Umbrella keeps the profile locally under its application data directory so it can reconnect later. Remove a profile from the VPN panel to delete its local copy. Do not share the `.conf` file.
+- Profiles stored by Umbrella are encrypted using Windows OS-backed protection through Electron `safeStorage` (DPAPI). Older plaintext profiles are migrated after the encrypted replacement has been verified; the original is removed only after that succeeds.
+- To install the WireGuard tunnel service, Umbrella creates a working `.conf` file under the app's `vpn/active` directory. This temporary working file contains the private key while the tunnel is active and is removed when you disconnect. Do not share the app's VPN data directory or copy the working file.
 - Umbrella checks the WireGuard Windows service and the peer handshake before showing the connection as active. The public IP is fetched from an external IP-check endpoint when a tunnel is running; if that endpoint is unavailable, the IP card may remain blank.
 - A dedicated kill switch is not included. Do not treat Umbrella VPN as a kill-switch-protected connection. A profile that does not route both `0.0.0.0/0` and `::/0` is flagged because IPv6 traffic may not use the tunnel.
 - Proton VPN Free has its own server, device, and feature limits. Umbrella does not bypass those limits or provide its own server network.
