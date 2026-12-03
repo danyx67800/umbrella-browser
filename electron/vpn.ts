@@ -191,10 +191,14 @@ export function detectVpnCountry(fileName: string, endpoint: string): VpnCountry
 
 export function parseWireGuardServiceState(output: string): boolean | null {
   // `sc query` is localized: an Italian Windows prints "STATO : 4  RUNNING" instead of "STATE : 4  RUNNING".
-  // Recognize a known Service Control Manager state; unknown output must never be treated as "stopped".
+  // Only the explicit STOPPED state proves that a tunnel no longer owns its plaintext working file.
   const match = output.match(/:\s*(\d+)\s+(STOPPED|START_PENDING|STOP_PENDING|RUNNING|CONTINUE_PENDING|PAUSE_PENDING|PAUSED)\b/i);
   if (!match) return null;
-  return Number(match[1]) === 4 && match[2].toUpperCase() === 'RUNNING';
+  const code = Number(match[1]);
+  const label = match[2].toUpperCase();
+  if (code === 1 && label === 'STOPPED') return false;
+  if (code >= 2 && code <= 7 && label !== 'STOPPED') return true;
+  return null;
 }
 
 export function parseWireGuardServiceRunning(output: string) {
