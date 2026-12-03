@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { nativeWireGuardTunnelConfigProtector, writeWireGuardDpapiConfig, type WireGuardTunnelConfigProtector } from './wireguard-dpapi';
+import { nativeWireGuardTunnelConfigProtector, writeWireGuardDpapiConfig, type WireGuardTunnelConfigProtector } from './wireguard-dpapi.ts';
 
 const execFileAsync = promisify(execFile);
 const TUNNEL_NAME = 'UmbrellaVPN';
