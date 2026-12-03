@@ -49,6 +49,13 @@ This verifies the baseline commit, not the current 0.5 development branch.
 - Windows installer signing still requires a certificate or signing identity; see [docs/CODE_SIGNING.md](docs/CODE_SIGNING.md).
 - The historical Git tag `v0.4.11` resolves to the older 0.4.6 source snapshot even though `main` now contains the synchronized 0.4.11 source. Do not move or rewrite a published tag silently; create the next release tag from the reviewed release commit.
 
+## Windows manual QA
+
+The step-by-step Windows 10/11 release checklist is maintained in [docs/WINDOWS_0.5_MANUAL_QA.md](docs/WINDOWS_0.5_MANUAL_QA.md). It uses a separate test profile and covers installation, existing browser flows, VPN encryption/migration, IPC boundaries, backup/restore and update behavior.
+
+- [ ] Complete the manual checklist on a real Windows 10/11 machine.
+- [ ] Verify upgrade from the current stable release with existing user data.
+
 ## Release gate
 
 Do not publish 0.5.0 until the current branch passes CI, the Windows installer and portable packages are tested, data/profile migration is verified, and the manual regression checklist covers the existing navigation, tabs, downloads, extensions, AdBlock, VPN, import, backup and updater flows.
