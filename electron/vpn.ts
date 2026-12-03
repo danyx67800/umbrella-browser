@@ -189,10 +189,16 @@ export function detectVpnCountry(fileName: string, endpoint: string): VpnCountry
   return COUNTRIES.find(({ code }) => new RegExp(`(?:^|[^a-z])${code}(?:[^a-z]|$)`, 'i').test(sample)) ?? null;
 }
 
+export function parseWireGuardServiceState(output: string): boolean | null {
+  // `sc query` is localized: an Italian Windows prints "STATO : 4  RUNNING" instead of "STATE : 4  RUNNING".
+  // Recognize a known Service Control Manager state; unknown output must never be treated as "stopped".
+  const match = output.match(/:\s*(\d+)\s+(STOPPED|START_PENDING|STOP_PENDING|RUNNING|CONTINUE_PENDING|PAUSE_PENDING|PAUSED)\b/i);
+  if (!match) return null;
+  return Number(match[1]) === 4 && match[2].toUpperCase() === 'RUNNING';
+}
+
 export function parseWireGuardServiceRunning(output: string) {
-  // `sc query` is localized: an Italian Windows prints "STATO : 4  RUNNING" instead of "STATE : 4  RUNNING",
-  // so match the numeric state value rather than the label.
-  return /:\s*4\s+RUNNING\b/i.test(output);
+  return parseWireGuardServiceState(output) === true;
 }
 
 export function parseLatestHandshake(output: string) {
@@ -404,7 +410,7 @@ export class WireGuardVpnManager {
     if (this.serviceStateReader) return await this.serviceStateReader();
     try {
       const { stdout } = await execFileAsync('sc.exe', ['query', SERVICE_NAME], { windowsHide: true, timeout: 5000 });
-      return parseWireGuardServiceRunning(stdout);
+      return parseWireGuardServiceState(stdout);
     } catch (error) {
       const commandError = error as NodeJS.ErrnoException & { stderr?: string; stdout?: string; status?: unknown };
       const detail = `${commandError.message ?? ''} ${commandError.stderr ?? ''} ${commandError.stdout ?? ''}`;
