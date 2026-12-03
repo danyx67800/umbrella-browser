@@ -23,3 +23,10 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run dist
+      - name: Upload Windows packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: umbrella-windows-packages-${{ github.sha }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 14
