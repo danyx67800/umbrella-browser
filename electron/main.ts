@@ -1,7 +1,7 @@
 import {
   app, BrowserWindow, WebContentsView, ipcMain, session, dialog, shell, nativeTheme, Notification, Menu, screen, clipboard, safeStorage,
   type BrowserWindowConstructorOptions, type DownloadItem, type Session, type WebContents, type MessageBoxOptions,
-  type MenuItemConstructorOptions
+  type MenuItemConstructorOptions, type IpcMainEvent, type IpcMainInvokeEvent
 } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
@@ -28,6 +28,7 @@ import { calculateExtensionPopupBounds } from './extension-popup-bounds';
 import { browserUserAgent } from './user-agent';
 import { getHttpOrigin, requestOriginFor } from './request-origin';
 import { pruneCompletedDownloads } from './download-retention';
+import { isTrustedIpcSender } from './ipc-security';
 
 const startupStartedAt = performance.now();
 const startupDiagnosticsEnabled = process.env.UMBRELLA_STARTUP_DIAGNOSTICS === '1';
@@ -209,7 +210,16 @@ let toolbarPopupWindow: BrowserWindow | null = null;
 let toolbarPopupKind: ToolbarPopupKind | null = null;
 let keepVpnPopupOpenDuringNativeDialog = false;
 let vpnManager: WireGuardVpnManager | null = null;
-const getVpnManager = () => vpnManager ??= new WireGuardVpnManager(getDataDirectory());
+const getVpnManager = () => vpnManager ??= new WireGuardVpnManager(
+  getDataDirectory(),
+  process.platform,
+  process.env,
+  {
+    isAvailable: () => safeStorage.isEncryptionAvailable(),
+    encrypt: (plainText) => safeStorage.encryptString(plainText),
+    decrypt: (encrypted) => safeStorage.decryptString(encrypted)
+  }
+);
 let database = getDatabase();
 let tabs: Tab[] = [];
 let activeTabId = '';
@@ -249,6 +259,81 @@ let lastMemorySuspensionAt = 0;
 // single network request.
 const contentsTabIndex = new Map<number, Tab>();
 const sitePermissionNames: SitePermissionName[] = ['media', 'geolocation', 'notifications', 'clipboard-read', 'midiSysex'];
+
+// The toolbar popup shares the preload, but it does not need the main window's
+// full API. Keep its explicit IPC surface deliberately small.
+const popupIpcChannels = new Set([
+  'browser:get-state',
+  'vpn:get-state',
+  'vpn:import-profile',
+  'vpn:connect',
+  'vpn:disconnect',
+  'vpn:remove-profile',
+  'vpn:open-provider',
+  'toolbar-popup:close',
+  'toolbar-popup:resize',
+  'toolbar-popup:action',
+  'downloads:open-history',
+  'settings:update',
+  'privacy:set-site-adblock-excluded',
+  'browser:reload',
+  'downloads:action'
+]);
+
+function expectedRendererDocumentUrl() {
+  return process.env.ELECTRON_RENDERER_URL
+    ?? pathToFileURL(join(__dirname, '../renderer/index.html')).href;
+}
+
+function isTrustedRendererUrlForMain(candidate: string) {
+  try {
+    const actual = new URL(candidate);
+    const expected = new URL(expectedRendererDocumentUrl());
+    return actual.protocol === expected.protocol
+      && actual.host === expected.host
+      && actual.pathname === expected.pathname
+      && (actual.protocol === 'file:' || actual.origin === expected.origin);
+  } catch {
+    return false;
+  }
+}
+
+function isTrustedAppIpcEvent(event: { sender: WebContents; senderFrame: { url: string } | null }, channel: string) {
+  const sender = event.sender;
+  return isTrustedIpcSender({
+    sender,
+    senderFrame: event.senderFrame,
+    mainFrame: sender.mainFrame,
+    mainWindowSender: mainWindow?.webContents,
+    popupWindowSender: toolbarPopupWindow?.webContents,
+    allowPopup: popupIpcChannels.has(channel),
+    frameUrl: event.senderFrame?.url ?? '',
+    expectedRendererUrl: expectedRendererDocumentUrl()
+  });
+}
+
+type AppIpcInvokeHandler = (event: IpcMainInvokeEvent, ...args: any[]) => any;
+type AppIpcListener = (event: IpcMainEvent, ...args: any[]) => void;
+
+function registerAppIpcHandler(channel: string, handler: AppIpcInvokeHandler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!isTrustedAppIpcEvent(event, channel)) return false;
+    if (channel === 'settings:update' && event.sender === toolbarPopupWindow?.webContents) {
+      const patch = args[0];
+      if (!patch || typeof patch !== 'object'
+        || Object.keys(patch).some((key) => key !== 'adBlockEnabled')
+        || typeof patch.adBlockEnabled !== 'boolean') return false;
+    }
+    return handler(event, ...args);
+  });
+}
+
+function registerAppIpcListener(channel: string, listener: AppIpcListener) {
+  ipcMain.on(channel, (event, ...args) => {
+    if (!isTrustedAppIpcEvent(event, channel)) return;
+    listener(event, ...args);
+  });
+}
 
 const activeTab = () => tabs.find((tab) => tab.id === activeTabId) ?? null;
 const tabWebContents = (tab: Tab) => {
@@ -1439,6 +1524,9 @@ function createWindow() {
   window.setMenuBarVisibility(false);
   window.removeMenu();
   window.webContents.on('before-input-event', handleBrowserShortcut);
+  window.webContents.on('will-navigate', (event, url) => {
+    if (!isTrustedRendererUrlForMain(url)) event.preventDefault();
+  });
   window.webContents.once('did-finish-load', () => logStartupTiming('renderer loaded'));
   window.once('ready-to-show', () => {
     logStartupTiming('window ready to show');
@@ -1509,7 +1597,7 @@ function currentTabView() {
   return tab ? tabWebContents(tab) : null;
 }
 
-ipcMain.handle('browser:get-state', async () => {
+registerAppIpcHandler('browser:get-state', async () => {
   await startupStatePromise;
   return getBrowserState(true);
 });
@@ -1519,12 +1607,12 @@ function isVpnPopupSender(sender: WebContents) {
     && sender === toolbarPopupWindow.webContents;
 }
 
-ipcMain.handle('vpn:get-state', (event) => {
+registerAppIpcHandler('vpn:get-state', (event) => {
   if (!isVpnPopupSender(event.sender)) return null;
   return getVpnManager().getStatus();
 });
 
-ipcMain.handle('vpn:import-profile', async (event) => {
+registerAppIpcHandler('vpn:import-profile', async (event) => {
   if (!isVpnPopupSender(event.sender) || !mainWindow || mainWindow.isDestroyed()) {
     return { ok: false, message: 'Azione non autorizzata.' };
   }
@@ -1548,7 +1636,7 @@ ipcMain.handle('vpn:import-profile', async (event) => {
   }
 });
 
-ipcMain.handle('vpn:connect', async (event, profileId: string) => {
+registerAppIpcHandler('vpn:connect', async (event, profileId: string) => {
   if (!isVpnPopupSender(event.sender) || typeof profileId !== 'string' || !mainWindow || mainWindow.isDestroyed()) {
     return { ok: false, message: 'Azione non autorizzata.' };
   }
@@ -1573,7 +1661,7 @@ ipcMain.handle('vpn:connect', async (event, profileId: string) => {
   }
 });
 
-ipcMain.handle('vpn:disconnect', async (event) => {
+registerAppIpcHandler('vpn:disconnect', async (event) => {
   if (!isVpnPopupSender(event.sender)) return { ok: false, message: 'Azione non autorizzata.' };
   const popup = toolbarPopupWindow;
   keepVpnPopupOpenDuringNativeDialog = true;
@@ -1584,14 +1672,14 @@ ipcMain.handle('vpn:disconnect', async (event) => {
   }
 });
 
-ipcMain.handle('vpn:remove-profile', (event, profileId: string) => {
+registerAppIpcHandler('vpn:remove-profile', (event, profileId: string) => {
   if (!isVpnPopupSender(event.sender) || typeof profileId !== 'string') {
     return { ok: false, message: 'Azione non autorizzata.' };
   }
   return getVpnManager().removeProfile(profileId);
 });
 
-ipcMain.handle('vpn:open-provider', async (event, target: 'wireguard' | 'proton') => {
+registerAppIpcHandler('vpn:open-provider', async (event, target: 'wireguard' | 'proton') => {
   if (!isVpnPopupSender(event.sender)) return false;
   const targetUrl = target === 'wireguard'
     ? 'https://www.wireguard.com/install/'
@@ -1600,7 +1688,7 @@ ipcMain.handle('vpn:open-provider', async (event, target: 'wireguard' | 'proton'
   try { await shell.openExternal(targetUrl); return true; }
   catch { return false; }
 });
-ipcMain.handle('toolbar-popup:open', async (
+registerAppIpcHandler('toolbar-popup:open', async (
   event,
   payload: { kind?: ToolbarPopupKind; bounds?: { right?: number; bottom?: number } }
 ) => {
@@ -1650,6 +1738,9 @@ ipcMain.handle('toolbar-popup:open', async (
     }
   });
   popup.setMenu(null);
+  popup.webContents.on('will-navigate', (event, url) => {
+    if (!isTrustedRendererUrlForMain(url)) event.preventDefault();
+  });
   toolbarPopupWindow = popup;
   toolbarPopupKind = kind;
   popup.on('closed', () => {
@@ -1692,12 +1783,12 @@ ipcMain.handle('toolbar-popup:open', async (
     return false;
   }
 });
-ipcMain.handle('toolbar-popup:close', (event) => {
+registerAppIpcHandler('toolbar-popup:close', (event) => {
   if (event.sender !== toolbarPopupWindow?.webContents || !toolbarPopupWindow || toolbarPopupWindow.isDestroyed()) return false;
   toolbarPopupWindow.close();
   return true;
 });
-ipcMain.handle('toolbar-popup:resize', (event, height: number) => {
+registerAppIpcHandler('toolbar-popup:resize', (event, height: number) => {
   if (event.sender !== toolbarPopupWindow?.webContents || !toolbarPopupWindow || toolbarPopupWindow.isDestroyed()) return false;
   if (typeof height !== 'number' || !Number.isFinite(height)) return false;
   const maxHeight = toolbarPopupKind === 'vpn' ? 650 : toolbarPopupKind === 'downloads' || toolbarPopupKind === 'menu' ? 520 : 470;
@@ -1711,7 +1802,7 @@ ipcMain.handle('toolbar-popup:resize', (event, height: number) => {
   if (!toolbarPopupWindow.isVisible()) toolbarPopupWindow.show();
   return true;
 });
-ipcMain.handle('toolbar-popup:action', (event, action: unknown) => {
+registerAppIpcHandler('toolbar-popup:action', (event, action: unknown) => {
   const popup = toolbarPopupWindow;
   if (
     !popup ||
@@ -1762,7 +1853,7 @@ ipcMain.handle('toolbar-popup:action', (event, action: unknown) => {
   mainWindow.focus();
   return true;
 });
-ipcMain.handle('downloads:open-history', (event) => {
+registerAppIpcHandler('downloads:open-history', (event) => {
   if (event.sender !== toolbarPopupWindow?.webContents || !mainWindow || mainWindow.isDestroyed()) return false;
   if (toolbarPopupWindow && !toolbarPopupWindow.isDestroyed()) toolbarPopupWindow.close();
   mainWindow.webContents.send('ui:open-downloads');
@@ -1770,12 +1861,12 @@ ipcMain.handle('downloads:open-history', (event) => {
   mainWindow.focus();
   return true;
 });
-ipcMain.on('browser:set-content-bounds', (_event, bounds: ContentBounds) => {
+registerAppIpcListener('browser:set-content-bounds', (_event, bounds: ContentBounds) => {
   if (!bounds || ![bounds.x, bounds.y, bounds.width, bounds.height].every(Number.isFinite)) return;
   contentBounds = { ...bounds, visible: !!bounds.visible, rounded: !!bounds.rounded };
   applyContentViewVisibility();
 });
-ipcMain.handle('permissions:respond', (_event, payload: { id?: string; allowed?: boolean }) => {
+registerAppIpcHandler('permissions:respond', (_event, payload: { id?: string; allowed?: boolean }) => {
   if (!payload?.id || typeof payload.allowed !== 'boolean') return false;
   const request = pendingPermissionRequests.take(payload.id);
   if (!request) return false;
@@ -1788,7 +1879,7 @@ ipcMain.handle('permissions:respond', (_event, payload: { id?: string; allowed?:
   emitState();
   return true;
 });
-ipcMain.handle('privacy:set-site-permission', (_event, payload: { origin?: string; permission?: SitePermissionName; allowed?: boolean | null }) => {
+registerAppIpcHandler('privacy:set-site-permission', (_event, payload: { origin?: string; permission?: SitePermissionName; allowed?: boolean | null }) => {
   const origin = payload?.origin;
   const permission = sitePermissionNames.find((item) => item === payload?.permission);
   if (!origin || getHttpOrigin(origin) !== origin || activeTab()?.incognito || getHttpOrigin(activeTab()?.url) !== origin || !permission) return false;
@@ -1802,7 +1893,7 @@ ipcMain.handle('privacy:set-site-permission', (_event, payload: { origin?: strin
   emitState();
   return true;
 });
-ipcMain.handle('privacy:set-site-adblock-excluded', (_event, payload: { origin?: string; excluded?: boolean }) => {
+registerAppIpcHandler('privacy:set-site-adblock-excluded', (_event, payload: { origin?: string; excluded?: boolean }) => {
   const origin = payload?.origin;
   if (!origin || getHttpOrigin(origin) !== origin || activeTab()?.incognito || getHttpOrigin(activeTab()?.url) !== origin || typeof payload.excluded !== 'boolean') return false;
   const exclusions = new Set(database.settings.adBlockExcludedSites);
@@ -1813,19 +1904,19 @@ ipcMain.handle('privacy:set-site-adblock-excluded', (_event, payload: { origin?:
   emitState();
   return true;
 });
-ipcMain.handle('browser:navigate', (_event, payload: { input: string; tabId?: string }) => {
+registerAppIpcHandler('browser:navigate', (_event, payload: { input: string; tabId?: string }) => {
   if (typeof payload?.input !== 'string' || payload.input.length > 4096) return false;
   navigate(payload.input, payload.tabId);
   return true;
 });
-ipcMain.handle('tabs:new', (_event, payload?: { url?: string; incognito?: boolean }) => {
+registerAppIpcHandler('tabs:new', (_event, payload?: { url?: string; incognito?: boolean }) => {
   if (payload?.url && !isSafeWebUrl(payload.url)) return null;
   return createTab(payload?.url, payload?.incognito);
 });
-ipcMain.handle('tabs:toggle-incognito', () => toggleIncognitoMode());
-ipcMain.handle('tabs:switch', (_event, id: string) => switchTab(id));
-ipcMain.handle('tabs:close', (_event, id: string) => closeTab(id));
-ipcMain.handle('tabs:context-menu', (_event, payload: { id: string; x: number; y: number }) => {
+registerAppIpcHandler('tabs:toggle-incognito', () => toggleIncognitoMode());
+registerAppIpcHandler('tabs:switch', (_event, id: string) => switchTab(id));
+registerAppIpcHandler('tabs:close', (_event, id: string) => closeTab(id));
+registerAppIpcHandler('tabs:context-menu', (_event, payload: { id: string; x: number; y: number }) => {
   if (!mainWindow || !payload || typeof payload.id !== 'string' || !tabs.some((tab) => tab.id === payload.id)) return false;
   const id = payload.id;
   const tab = tabs.find((item) => item.id === id);
@@ -1845,16 +1936,16 @@ ipcMain.handle('tabs:context-menu', (_event, payload: { id: string; x: number; y
   menu.popup({ window: mainWindow, x: Math.max(0, Math.floor(payload.x)), y: Math.max(0, Math.floor(payload.y)) });
   return true;
 });
-ipcMain.handle('tabs:duplicate', (_event, id: string) => {
+registerAppIpcHandler('tabs:duplicate', (_event, id: string) => {
   const tab = tabs.find((candidate) => candidate.id === id);
   if (tab?.url && isSafeWebUrl(tab.url)) return createTab(tab.url, tab.incognito);
   return createTab(undefined, !!tab?.incognito);
 });
-ipcMain.handle('tabs:restore', () => {
+registerAppIpcHandler('tabs:restore', () => {
   const previous = recentlyClosed.shift();
   return previous ? createTab(previous.url, false) : null;
 });
-ipcMain.handle('tabs:move', (_event, payload: { id: string; targetIndex: number }) => {
+registerAppIpcHandler('tabs:move', (_event, payload: { id: string; targetIndex: number }) => {
   const from = tabs.findIndex((tab) => tab.id === payload?.id);
   if (from < 0 || !Number.isInteger(payload.targetIndex)) return;
   const [tab] = tabs.splice(from, 1);
@@ -1867,16 +1958,16 @@ ipcMain.handle('tabs:move', (_event, payload: { id: string; targetIndex: number 
   tabs.splice(insertionIndex, 0, tab);
   emitState();
 });
-ipcMain.handle('browser:back', () => { const history = currentTabView()?.navigationHistory; if (history?.canGoBack()) history.goBack(); });
-ipcMain.handle('browser:forward', () => { const history = currentTabView()?.navigationHistory; if (history?.canGoForward()) history.goForward(); });
-ipcMain.handle('browser:reload', () => currentTabView()?.reload());
-ipcMain.handle('browser:stop', () => currentTabView()?.stop());
-ipcMain.handle('browser:find', (_event, query: string) => {
+registerAppIpcHandler('browser:back', () => { const history = currentTabView()?.navigationHistory; if (history?.canGoBack()) history.goBack(); });
+registerAppIpcHandler('browser:forward', () => { const history = currentTabView()?.navigationHistory; if (history?.canGoForward()) history.goForward(); });
+registerAppIpcHandler('browser:reload', () => currentTabView()?.reload());
+registerAppIpcHandler('browser:stop', () => currentTabView()?.stop());
+registerAppIpcHandler('browser:find', (_event, query: string) => {
   if (typeof query === 'string' && query.length < 500) currentTabView()?.findInPage(query);
 });
-ipcMain.handle('browser:stop-find', () => currentTabView()?.stopFindInPage('clearSelection'));
+registerAppIpcHandler('browser:stop-find', () => currentTabView()?.stopFindInPage('clearSelection'));
 
-ipcMain.handle('bookmarks:toggle-current', () => {
+registerAppIpcHandler('bookmarks:toggle-current', () => {
   const tab = activeTab();
   if (!tab || !isSafeWebUrl(tab.url) || tab.incognito) return false;
   const existing = database.bookmarks.find((bookmark) => bookmark.url === tab.url);
@@ -1884,7 +1975,7 @@ ipcMain.handle('bookmarks:toggle-current', () => {
   else database.bookmarks.unshift({ id: randomUUID(), title: tab.title || tab.url, url: tab.url, createdAt: Date.now() });
   saveDatabase(); emitState(); return true;
 });
-ipcMain.handle('bookmarks:add', (_event, payload: { title: string; url: string }) => {
+registerAppIpcHandler('bookmarks:add', (_event, payload: { title: string; url: string }) => {
   if (!payload || typeof payload.url !== 'string' || !isSafeWebUrl(payload.url)) return false;
   if (!database.bookmarks.some((bookmark) => bookmark.url === payload.url)) {
     database.bookmarks.unshift({ id: randomUUID(), title: String(payload.title || payload.url).slice(0, 160), url: payload.url, createdAt: Date.now() });
@@ -1892,16 +1983,16 @@ ipcMain.handle('bookmarks:add', (_event, payload: { title: string; url: string }
   }
   return true;
 });
-ipcMain.handle('bookmarks:remove', (_event, id: string) => {
+registerAppIpcHandler('bookmarks:remove', (_event, id: string) => {
   database.bookmarks = database.bookmarks.filter((bookmark) => bookmark.id !== id); saveDatabase(); emitState();
 });
-ipcMain.handle('bookmarks:update', (_event, payload: { id: string; title: string; url: string }) => {
+registerAppIpcHandler('bookmarks:update', (_event, payload: { id: string; title: string; url: string }) => {
   if (!payload || !isSafeWebUrl(payload.url)) return false;
   const bookmark = database.bookmarks.find((item) => item.id === payload.id);
   if (bookmark) { bookmark.title = String(payload.title).slice(0, 160); bookmark.url = payload.url; saveDatabase(); emitState(); }
   return !!bookmark;
 });
-ipcMain.handle('start-page-shortcuts:add', (_event, payload: { title: string; url: string }) => {
+registerAppIpcHandler('start-page-shortcuts:add', (_event, payload: { title: string; url: string }) => {
   if (!payload || typeof payload.title !== 'string' || typeof payload.url !== 'string') {
     return { ok: false, reason: 'invalid' as const };
   }
@@ -1916,7 +2007,7 @@ ipcMain.handle('start-page-shortcuts:add', (_event, payload: { title: string; ur
   emitState();
   return { ok: true as const };
 });
-ipcMain.handle('start-page-shortcuts:update', (_event, payload: { id: string; title: string; url: string }) => {
+registerAppIpcHandler('start-page-shortcuts:update', (_event, payload: { id: string; title: string; url: string }) => {
   if (!payload || typeof payload.id !== 'string' || typeof payload.title !== 'string' || typeof payload.url !== 'string') {
     return { ok: false, reason: 'invalid' as const };
   }
@@ -1930,7 +2021,7 @@ ipcMain.handle('start-page-shortcuts:update', (_event, payload: { id: string; ti
   emitState();
   return { ok: true as const };
 });
-ipcMain.handle('start-page-shortcuts:remove', (_event, id: string) => {
+registerAppIpcHandler('start-page-shortcuts:remove', (_event, id: string) => {
   if (typeof id !== 'string') return false;
   const updated = database.startPageShortcuts.filter((shortcut) => shortcut.id !== id);
   if (updated.length === database.startPageShortcuts.length) return false;
@@ -1939,14 +2030,14 @@ ipcMain.handle('start-page-shortcuts:remove', (_event, id: string) => {
   emitState();
   return true;
 });
-ipcMain.handle('history:remove', (_event, id: string) => {
+registerAppIpcHandler('history:remove', (_event, id: string) => {
   database.history = database.history.filter((visit) => visit.id !== id); touchHistory(); saveDatabase(); emitState();
 });
-ipcMain.handle('history:search', (_event, query: string) =>
+registerAppIpcHandler('history:search', (_event, query: string) =>
   searchHistory(database.history, typeof query === 'string' ? query.slice(0, 300) : ''));
-ipcMain.handle('history:clear', () => { database.history = []; touchHistory(); saveDatabase(); emitState(); });
+registerAppIpcHandler('history:clear', () => { database.history = []; touchHistory(); saveDatabase(); emitState(); });
 
-ipcMain.handle('downloads:action', (_event, payload: { id: string; action: string }) => {
+registerAppIpcHandler('downloads:action', (_event, payload: { id: string; action: string }) => {
   const entry = downloads.get(payload?.id);
   if (!entry) return false;
   const { item, record } = entry;
@@ -1961,7 +2052,7 @@ ipcMain.handle('downloads:action', (_event, payload: { id: string; action: strin
   return true;
 });
 
-ipcMain.handle('settings:update', async (_event, patch: Partial<AppSettings>) => {
+registerAppIpcHandler('settings:update', async (_event, patch: Partial<AppSettings>) => {
   const allowed: Partial<AppSettings> = {};
   if (isLanguageCode(patch.language)) allowed.language = patch.language;
   if (patch.theme === 'dark' || patch.theme === 'light' || patch.theme === 'system') allowed.theme = patch.theme;
@@ -2018,7 +2109,7 @@ ipcMain.handle('settings:update', async (_event, patch: Partial<AppSettings>) =>
   emitState();
   return database.settings;
 });
-ipcMain.handle('tabs:memory', () => {
+registerAppIpcHandler('tabs:memory', () => {
   const metrics = app.getAppMetrics();
   const rows = tabs.map((tab) => {
     const contents = tabWebContents(tab);
@@ -2037,7 +2128,7 @@ ipcMain.handle('tabs:memory', () => {
 
 const vpnProfilesDirectory = () => join(getDataDirectory(), 'vpn', 'profiles');
 
-ipcMain.handle('backup:export', async (event) => {
+registerAppIpcHandler('backup:export', async (event) => {
   if (event.sender !== mainWindow?.webContents || !mainWindow || mainWindow.isDestroyed()) {
     return { ok: false, message: 'Operazione non autorizzata.' };
   }
@@ -2087,7 +2178,7 @@ ipcMain.handle('backup:export', async (event) => {
   }
 });
 
-ipcMain.handle('backup:import', async (event) => {
+registerAppIpcHandler('backup:import', async (event) => {
   if (event.sender !== mainWindow?.webContents || !mainWindow || mainWindow.isDestroyed()) {
     return { ok: false, message: 'Operazione non autorizzata.' };
   }
@@ -2273,7 +2364,7 @@ async function isUmbrellaDefaultBrowser(): Promise<boolean> {
     && app.isDefaultProtocolClient('https', executable, args);
 }
 
-ipcMain.handle('browser:set-default', async () => {
+registerAppIpcHandler('browser:set-default', async () => {
   if (process.platform !== 'win32') {
     return { registered: false, isDefault: await isUmbrellaDefaultBrowser(), settingsOpened: false, message: 'La selezione del browser predefinito è gestita dal sistema operativo.' };
   }
@@ -2301,7 +2392,7 @@ ipcMain.handle('browser:set-default', async () => {
   };
 });
 
-ipcMain.handle('browser:check-default', async () => {
+registerAppIpcHandler('browser:check-default', async () => {
   const isDefault = await isUmbrellaDefaultBrowser();
   return {
     registered: await isUmbrellaRegistered(),
@@ -2313,7 +2404,7 @@ ipcMain.handle('browser:check-default', async () => {
   };
 });
 
-ipcMain.handle('discord:open-developer-portal', async () => {
+registerAppIpcHandler('discord:open-developer-portal', async () => {
   try {
     await shell.openExternal('https://discord.com/developers/applications');
     return true;
@@ -2323,13 +2414,13 @@ ipcMain.handle('discord:open-developer-portal', async () => {
   }
 });
 
-ipcMain.handle('browser:scan-import-sources', async () => {
+registerAppIpcHandler('browser:scan-import-sources', async () => {
   const { discoverBrowserProfiles } = await import('./browser-import');
   logStartupTiming('browser import module loaded');
   return discoverBrowserProfiles();
 });
 
-ipcMain.handle('browser:choose-custom-import-source', async () => {
+registerAppIpcHandler('browser:choose-custom-import-source', async () => {
   const options = {
     title: 'Seleziona la cartella del profilo browser',
     buttonLabel: 'Usa questa cartella',
@@ -2345,7 +2436,7 @@ ipcMain.handle('browser:choose-custom-import-source', async () => {
   return registerCustomBrowserProfile(selection.filePaths[0]);
 });
 
-ipcMain.handle('browser:import-profile', async (_event, payload: {
+registerAppIpcHandler('browser:import-profile', async (_event, payload: {
   browserId: string;
   profileId: string;
   options: { bookmarks: boolean; history: boolean };
@@ -2423,7 +2514,7 @@ ipcMain.handle('browser:import-profile', async (_event, payload: {
   }
 });
 
-ipcMain.handle('wallpaper:choose', async () => {
+registerAppIpcHandler('wallpaper:choose', async () => {
   const openChoice = mainWindow && !mainWindow.isDestroyed()
     ? dialog.showOpenDialog(mainWindow, {
     title: 'Scegli lo sfondo di Umbrella',
@@ -2462,12 +2553,12 @@ ipcMain.handle('wallpaper:choose', async () => {
     return false;
   }
 });
-ipcMain.handle('wallpaper:reset', () => {
+registerAppIpcHandler('wallpaper:reset', () => {
   database.settings.wallpaperPath = null;
   saveDatabase(); emitState(); return true;
 });
 
-ipcMain.handle('extensions:add', async () => {
+registerAppIpcHandler('extensions:add', async () => {
   const openChoice = mainWindow && !mainWindow.isDestroyed()
     ? dialog.showOpenDialog(mainWindow, {
     title: 'Seleziona la cartella di un’estensione Chrome estratta',
@@ -2504,7 +2595,7 @@ ipcMain.handle('extensions:add', async () => {
     return { ok: false, message: error instanceof Error ? error.message : 'Installazione non riuscita.' };
   }
 });
-ipcMain.handle('extensions:install-store', async (_event, payload: { input?: string }) => {
+registerAppIpcHandler('extensions:install-store', async (_event, payload: { input?: string }) => {
   const extensionId = parseChromeWebStoreExtensionId(typeof payload?.input === 'string' ? payload.input : '');
   if (!extensionId) {
     return { ok: false, message: 'Incolla il link di un’estensione del Chrome Web Store oppure il suo ID.' };
@@ -2596,7 +2687,7 @@ ipcMain.handle('extensions:install-store', async (_event, payload: { input?: str
     return { ok: false, message: error instanceof Error ? error.message : 'Installazione non riuscita.' };
   }
 });
-ipcMain.handle('extensions:set-enabled', async (_event, payload: { id: string; enabled: boolean }) => {
+registerAppIpcHandler('extensions:set-enabled', async (_event, payload: { id: string; enabled: boolean }) => {
   const item = database.extensions.find((entry) => entry.id === payload?.id);
   if (!item || typeof payload.enabled !== 'boolean') return false;
   const ses = session.fromPartition(DEFAULT_PARTITION, { cache: true });
@@ -2615,14 +2706,14 @@ ipcMain.handle('extensions:set-enabled', async (_event, payload: { id: string; e
     return false;
   }
 });
-ipcMain.handle('extensions:remove', (_event, id: string) => {
+registerAppIpcHandler('extensions:remove', (_event, id: string) => {
   const item = database.extensions.find((entry) => entry.id === id);
   if (!item) return false;
   if (item.enabled) session.fromPartition(DEFAULT_PARTITION, { cache: true }).extensions.removeExtension(item.id);
   database.extensions = database.extensions.filter((entry) => entry.id !== id);
   saveDatabase(); emitState(); return true;
 });
-ipcMain.handle('extensions:open-popup', async (_event, payload: { id?: string; position?: { right?: number; bottom?: number } }) => {
+registerAppIpcHandler('extensions:open-popup', async (_event, payload: { id?: string; position?: { right?: number; bottom?: number } }) => {
   const item = database.extensions.find((entry) => entry.id === payload?.id && entry.enabled);
   if (!item || !mainWindow || mainWindow.isDestroyed()) return { ok: false, message: 'Estensione non disponibile.' };
 
@@ -2756,7 +2847,7 @@ ipcMain.handle('extensions:open-popup', async (_event, payload: { id?: string; p
     return { ok: false, message: 'Caricamento del popup non riuscito.' };
   }
 });
-ipcMain.handle('settings:clear-data', async () => {
+registerAppIpcHandler('settings:clear-data', async () => {
   const clearOptions: MessageBoxOptions = {
     type: 'warning', title: 'Elimina dati di navigazione',
     message: 'Vuoi eliminare cookie, cache e dati dei siti?',
@@ -2774,7 +2865,7 @@ ipcMain.handle('settings:clear-data', async () => {
   emitState();
   return true;
 });
-ipcMain.handle('app:uninstall', async () => {
+registerAppIpcHandler('app:uninstall', async () => {
   if (process.platform !== 'win32' || !app.isPackaged) {
     return { ok: false, message: 'La disinstallazione è disponibile solo nella versione installata per Windows.' };
   }
@@ -2809,7 +2900,7 @@ ipcMain.handle('app:uninstall', async () => {
   quitTimer.unref?.();
   return { ok: true, message: 'Programma di disinstallazione avviato.' };
 });
-ipcMain.handle('bookmarks:export', async () => {
+registerAppIpcHandler('bookmarks:export', async () => {
   const saveChoice = mainWindow && !mainWindow.isDestroyed()
     ? dialog.showSaveDialog(mainWindow, {
     title: 'Esporta preferiti', defaultPath: 'umbrella-bookmarks.json',
@@ -2824,7 +2915,7 @@ ipcMain.handle('bookmarks:export', async () => {
   writeFileSync(choice.filePath, JSON.stringify(database.bookmarks, null, 2), 'utf8');
   return true;
 });
-ipcMain.handle('bookmarks:import', async () => {
+registerAppIpcHandler('bookmarks:import', async () => {
   const openChoice = mainWindow && !mainWindow.isDestroyed()
     ? dialog.showOpenDialog(mainWindow, {
     title: 'Importa preferiti da un browser',
@@ -2878,11 +2969,11 @@ ipcMain.handle('bookmarks:import', async () => {
   }
 });
 
-ipcMain.handle('updates:get-state', async () => (await getUpdateController()).getState());
-ipcMain.handle('updates:check', async () => (await getUpdateController()).check());
-ipcMain.handle('updates:install', async () => (await getUpdateController()).install());
+registerAppIpcHandler('updates:get-state', async () => (await getUpdateController()).getState());
+registerAppIpcHandler('updates:check', async () => (await getUpdateController()).check());
+registerAppIpcHandler('updates:install', async () => (await getUpdateController()).install());
 
-ipcMain.handle('window:action', (_event, action: string) => {
+registerAppIpcHandler('window:action', (_event, action: string) => {
   if (!mainWindow) return;
   if (action === 'minimize') mainWindow.minimize();
   else if (action === 'maximize') mainWindow.isMaximized() ? mainWindow.unmaximize() : mainWindow.maximize();
