@@ -69,6 +69,18 @@ npm run verify:engine   # avvio headless del motore reale, senza toccare il prof
 
 Per avere le sezioni Privacy e VPN dentro `chrome://settings` serve un motore compilato con la patch descritta in [chromium/README.md](chromium/README.md). La shell usa la porta fissa `47821` per farsi incorporare; se è occupata si ferma con un errore esplicito.
 
+## Builder Windows per Chromium
+
+In `tools/umbrella-builder` c'è una piccola app WinForms (.NET Framework 4.8, nessuna dipendenza) che compila un sorgente Chromium già sincronizzato: selezioni la cartella `src`, applica `chromium/umbrella-settings.patch` se manca, crea `args.gn` quando serve, lancia `gn gen` e poi `autoninja -C out\Default chrome`. Mostra log e avanzamento, salva il log e permette di annullare la build. Non scarica il sorgente e non crea il pacchetto finale.
+
+```bash
+cd tools/umbrella-builder
+build.cmd
+UmbrellaBuilder.exe
+```
+
+Dettagli, prerequisiti e controlli `--check`/`--dry-run` in [`tools/umbrella-builder/README.md`](tools/umbrella-builder/README.md).
+
 ## Funzioni
 
 ### Nuova scheda
