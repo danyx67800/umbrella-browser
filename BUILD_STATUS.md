@@ -2,7 +2,7 @@
 
 ## Current source state
 
-- Product version in `package.json`: **0.4.11**.
+- Product version in `package.json`: **0.5.0-dev.1** (development build; not a stable release).
 - Active development branch: `development/umbrella-0.5`.
 - Target release: **0.5.0**, not yet versioned or published.
 - Product target: Windows 10/11 x64.
