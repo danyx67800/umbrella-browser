@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# Only the newest revision of a given PR/ref should consume a Windows build runner.
+concurrency:
+  group: umbrella-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     # The browser targets Windows only, and the import tests exercise Windows
