@@ -26,12 +26,18 @@ jobs:
         run: node scripts/summarize-npm-audit.mjs
         continue-on-error: true
       - run: npm run dist
-      - name: Upload Windows packages and audit report
+      - name: Upload Windows packages
         uses: actions/upload-artifact@v4
         with:
           name: umbrella-windows-packages-${{ github.sha }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload dependency audit reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: umbrella-dependency-audit-${{ github.sha }}
           path: |
-            release/*
             npm-audit.json
             npm-audit-runtime.json
           if-no-files-found: error
