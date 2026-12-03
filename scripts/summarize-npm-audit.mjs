@@ -89,6 +89,10 @@ if (!audit) {
       for (const [name, vulnerability] of Object.entries(runtimeReport.vulnerabilities ?? {})) {
         console.log(`- runtime [${vulnerability.severity}] ${name}: ${vulnerability.range ?? 'affected range unavailable'}`);
       }
+      if ((runtimeSummary.total ?? 0) > 0) {
+        console.error('Production/runtime dependencies contain known advisories. Fix them before accepting this build.');
+        process.exitCode = 1;
+      }
     } catch {
       console.error('Unable to generate the runtime-only npm audit report.');
       if (runtimeAudit.stderr) console.error(runtimeAudit.stderr.trim());
