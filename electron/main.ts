@@ -28,7 +28,7 @@ import { calculateExtensionPopupBounds } from './extension-popup-bounds';
 import { browserUserAgent } from './user-agent';
 import { getHttpOrigin, requestOriginFor } from './request-origin';
 import { pruneCompletedDownloads } from './download-retention';
-import { isTrustedIpcSender } from './ipc-security';
+import { isPopupIpcChannelAllowed, isTrustedIpcSender } from './ipc-security';
 
 const startupStartedAt = performance.now();
 const startupDiagnosticsEnabled = process.env.UMBRELLA_STARTUP_DIAGNOSTICS === '1';
@@ -262,23 +262,7 @@ const sitePermissionNames: SitePermissionName[] = ['media', 'geolocation', 'noti
 
 // The toolbar popup shares the preload, but it does not need the main window's
 // full API. Keep its explicit IPC surface deliberately small.
-const popupIpcChannels = new Set([
-  'browser:get-state',
-  'vpn:get-state',
-  'vpn:import-profile',
-  'vpn:connect',
-  'vpn:disconnect',
-  'vpn:remove-profile',
-  'vpn:open-provider',
-  'toolbar-popup:close',
-  'toolbar-popup:resize',
-  'toolbar-popup:action',
-  'downloads:open-history',
-  'settings:update',
-  'privacy:set-site-adblock-excluded',
-  'browser:reload',
-  'downloads:action'
-]);
+
 
 function expectedRendererDocumentUrl() {
   return process.env.ELECTRON_RENDERER_URL
@@ -306,7 +290,7 @@ function isTrustedAppIpcEvent(event: { sender: WebContents; senderFrame: { url: 
     mainFrame: sender.mainFrame,
     mainWindowSender: mainWindow?.webContents,
     popupWindowSender: toolbarPopupWindow?.webContents,
-    allowPopup: popupIpcChannels.has(channel),
+    allowPopup: isPopupIpcChannelAllowed(toolbarPopupKind, channel),
     frameUrl: event.senderFrame?.url ?? '',
     expectedRendererUrl: expectedRendererDocumentUrl()
   });
@@ -318,11 +302,17 @@ type AppIpcListener = (event: IpcMainEvent, ...args: any[]) => void;
 function registerAppIpcHandler(channel: string, handler: AppIpcInvokeHandler) {
   ipcMain.handle(channel, (event, ...args) => {
     if (!isTrustedAppIpcEvent(event, channel)) return false;
-    if (channel === 'settings:update' && event.sender === toolbarPopupWindow?.webContents) {
-      const patch = args[0];
-      if (!patch || typeof patch !== 'object'
-        || Object.keys(patch).some((key) => key !== 'adBlockEnabled')
-        || typeof patch.adBlockEnabled !== 'boolean') return false;
+    if (event.sender === toolbarPopupWindow?.webContents) {
+      if (channel === 'settings:update') {
+        const patch = args[0];
+        if (!patch || typeof patch !== 'object'
+          || Object.keys(patch).some((key) => key !== 'adBlockEnabled')
+          || typeof patch.adBlockEnabled !== 'boolean') return false;
+      }
+      if (channel === 'downloads:action') {
+        const payload = args[0];
+        if (!payload || payload.action !== 'show') return false;
+      }
     }
     return handler(event, ...args);
   });
