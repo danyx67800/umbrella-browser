@@ -194,3 +194,48 @@ test('refuses to import a new VPN profile if OS-backed encryption is unavailable
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('removes stale plaintext tunnel files only after Windows confirms the service is stopped', async () => {
+  for (const serviceState of [false, true, null] as const) {
+    const root = await mkdtemp(join(tmpdir(), 'umbrella-vpn-stale-'));
+    try {
+      const activeDirectory = join(root, 'vpn', 'active');
+      await mkdir(activeDirectory, { recursive: true });
+      const configPath = join(activeDirectory, 'UmbrellaVPN.conf');
+      const metadataPath = join(root, 'vpn', 'active-profile.json');
+      await writeFile(configPath, validConfig, 'utf8');
+      await writeFile(metadataPath, JSON.stringify({ id: 'legacy-id', startedAt: 123 }), 'utf8');
+
+      const manager = new WireGuardVpnManager(root, 'win32', {}, testProtector, () => serviceState);
+      await manager.getStatus();
+
+      if (serviceState === false) {
+        await assert.rejects(readFile(configPath));
+        await assert.rejects(readFile(metadataPath));
+      } else {
+        assert.equal(await readFile(configPath, 'utf8'), validConfig);
+        assert.equal(JSON.parse(await readFile(metadataPath, 'utf8')).id, 'legacy-id');
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('does not start a second tunnel when Windows cannot determine service state', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'umbrella-vpn-unknown-service-'));
+  try {
+    const wireGuardDirectory = join(root, 'WireGuard');
+    await mkdir(wireGuardDirectory, { recursive: true });
+    await writeFile(join(wireGuardDirectory, 'wireguard.exe'), '', 'utf8');
+    const sourcePath = join(root, 'profile.conf');
+    await writeFile(sourcePath, validConfig, 'utf8');
+    const manager = new WireGuardVpnManager(root, 'win32', { ProgramFiles: root }, testProtector, () => null);
+    const profile = await manager.importProfile(sourcePath);
+    const result = await manager.connect(profile.id);
+    assert.equal(result.ok, false);
+    assert.match(result.message, /Non avvio un secondo tunnel/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
