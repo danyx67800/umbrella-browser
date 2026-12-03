@@ -19,8 +19,8 @@
 ## Audit delle dipendenze
 
 - Verifica eseguita nella CI Windows del 3 dicembre 2026: `npm audit --omit=dev` ha riportato **0 vulnerabilità** nella dependency tree di produzione/runtime.
-- L'audit completo ha riportato **8 avvisi** nelle dipendenze di sviluppo e packaging: 1 critical (`cross-spawn`), 1 high (`tar`) e 6 moderate legati alla catena Electron Builder/`minimatch`.
-- Questi risultati riguardano il toolchain di sviluppo/build e non dimostrano una vulnerabilità nelle dipendenze runtime distribuite. Restano comunque da trattare prima di un flusso di build affidabile: in particolare, gli aggiornamenti di major di `tar` e `minimatch` devono essere verificati con una build Windows, senza usare downgrade forzati.
+- L'audit completo ha riportato **7 pacchetti vulnerabili** nelle dipendenze di sviluppo e packaging: 1 high (`tar`) e 6 moderate legati alla catena Electron Builder/`minimatch`. L'override di `cross-spawn` è già presente nel lockfile e non compare nel report corrente.
+- Questi risultati riguardano il toolchain di sviluppo/build e non dimostrano una vulnerabilità nelle dipendenze runtime distribuite. Restano comunque da trattare prima di un flusso di build affidabile: `tar` 8 introduce modifiche API non retrocompatibili e `minimatch` 11 è ESM-only; non vanno forzati con override finché la versione stabile di Electron Builder non li supporta.
 - La CI conserva due report JSON distinti, uno completo e uno senza devDependencies.
 
 ## Importazione dati da browser
@@ -45,7 +45,8 @@
 - Il renderer non può scegliere liberamente percorsi o avviare processi: importa profili tramite dialogo nativo e invoca azioni IPC controllate dal processo principale.
 - La configurazione è limitata a direttive WireGuard dichiarative; direttive personalizzate come `PostUp` e `PostDown` vengono rifiutate.
 - I profili WireGuard archiviati da Umbrella sono cifrati tramite `safeStorage` e la protezione Windows DPAPI. I profili legacy in chiaro vengono migrati solo dopo verifica della copia cifrata; se la cifratura non è disponibile, Umbrella conserva la copia legacy e avvisa l'utente, ma non importa nuovi profili.
-- Per installare il servizio WireGuard viene creato un file di lavoro `.conf` in `vpn/active`. Questo file contiene temporaneamente la chiave privata finché il tunnel è attivo; viene rimosso alla disconnessione. Se Umbrella si arresta in modo anomalo, il successivo controllo dello stato rimuove i file residui solo dopo una conferma di arresto del servizio da Windows; in caso di stato non verificabile, li conserva.
+- Per installare il servizio WireGuard viene creato `vpn/active/UmbrellaVPN.conf.dpapi` nel formato nativo WireGuard per Windows: DPAPI protegge il contenuto a livello macchina e usa il nome del tunnel come descrizione verificata da WireGuard. Umbrella verifica il round-trip prima di avviare il servizio e non scrive una copia temporanea .conf in chiaro su disco.
+- Il file .conf.dpapi e gli eventuali file di lavoro legacy vengono eliminati solo dopo una conferma di arresto del servizio da Windows. Se lo stato del servizio è sconosciuto, Umbrella conserva i file per sicurezza. La directory dati per utente deve mantenere le ACL Windows predefinite e non va condivisa.
 - Attivazione e disattivazione invocano il client ufficiale WireGuard con elevazione amministrativa di Windows. Le route effettive dipendono dal profilo importato.
 - La sola presenza del servizio non è sufficiente: Umbrella distingue un adattatore attivo da un peer verificato e mostra lo stato verificato solo con un handshake recente. Se l'adattatore è attivo ma l'handshake non è disponibile, il pannello lo segnala e mantiene la possibilità di disconnettere. L'IP pubblico viene consultato tramite un endpoint esterno solo dopo un handshake recente del peer.
 - Non è implementato un Kill Switch dedicato; la funzionalità non deve essere descritta come protezione garantita contro la perdita del tunnel.
