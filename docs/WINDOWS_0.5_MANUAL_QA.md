@@ -44,11 +44,13 @@ Use this checklist on a Windows 10/11 x64 test account or a separate Windows pro
 - [ ] Connect and confirm the Windows UAC prompt appears and the official WireGuard tunnel service starts.
 - [ ] Confirm the UI distinguishes an active adapter from a recent peer handshake.
 - [ ] Confirm the public IP is shown only when a recent handshake is verified.
-- [ ] Disconnect and confirm the service is stopped before the temporary `vpn/active/UmbrellaVPN.conf` and active metadata are removed.
+- [ ] During connection, confirm `vpn/active/UmbrellaVPN.conf.dpapi` exists and does not contain a plaintext `PrivateKey` string; confirm no new `UmbrellaVPN.conf` is written.
+- [ ] Disconnect and confirm Windows reports the service stopped before the DPAPI working file, any legacy plaintext working file and active metadata are removed.
 - [ ] Try a profile without a default IPv4 or IPv6 route and verify the corresponding warning appears.
 - [ ] Create a legacy test profile using the old plaintext `.conf` + JSON format, launch Umbrella and confirm it migrates to `.conf.enc` only after successful decrypt/read verification.
-- [ ] Simulate a missing/unavailable WireGuard service query in a test environment and confirm Umbrella does not delete the temporary config when status is unknown.
-- [ ] Simulate an interrupted start/stop transition and confirm temporary config is retained until Windows reports `STOPPED`.
+- [ ] Simulate a missing/unavailable WireGuard service query in a test environment and confirm Umbrella does not delete the DPAPI working config when status is unknown.
+- [ ] Simulate an interrupted start/stop transition and confirm the DPAPI file is retained until Windows reports `STOPPED`.
+- [ ] Verify the .conf.dpapi file is accepted by the installed official WireGuard Windows client and the tunnel starts successfully; the unit test round-trip alone does not replace this runtime check.
 - [ ] Export a backup containing a VPN profile; verify the backup is encrypted and contains no plaintext `PrivateKey`.
 - [ ] Restore the backup to another test profile and confirm the restored VPN config is stored encrypted.
 - [ ] Remove a VPN profile and confirm both encrypted and legacy copies are removed only when it is safe to do so.
