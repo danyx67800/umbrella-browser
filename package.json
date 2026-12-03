@@ -1,6 +1,6 @@
 {
   "name": "umbrella-browser",
-  "version": "0.4.11",
+  "version": "0.5.0-dev.1",
   "private": true,
   "description": "Umbrella — a minimal, privacy-conscious Chromium desktop browser with custom wallpapers, Chrome-compatible extensions and integrated ad blocking.",
   "main": "./out/main/index.js",
