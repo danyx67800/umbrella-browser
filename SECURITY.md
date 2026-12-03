@@ -40,7 +40,7 @@
 - I profili WireGuard archiviati da Umbrella sono cifrati tramite `safeStorage` e la protezione Windows DPAPI. I profili legacy in chiaro vengono migrati solo dopo verifica della copia cifrata; se la cifratura non è disponibile, Umbrella conserva la copia legacy e avvisa l'utente, ma non importa nuovi profili.
 - Per installare il servizio WireGuard viene creato un file di lavoro `.conf` in `vpn/active`. Questo file contiene temporaneamente la chiave privata finché il tunnel è attivo; viene rimosso alla disconnessione. La protezione di questa copia temporanea e la pulizia dopo arresti anomali restano aspetti da verificare in un test Windows reale.
 - Attivazione e disattivazione invocano il client ufficiale WireGuard con elevazione amministrativa di Windows. Le route effettive dipendono dal profilo importato.
-- La presenza del servizio non basta per dichiarare la VPN connessa: Umbrella richiede un handshake WireGuard recente. L'IP pubblico è consultato tramite un endpoint esterno solo dopo l'handshake.
+- La sola presenza del servizio non è sufficiente: Umbrella distingue un adattatore attivo da un peer verificato e mostra lo stato verificato solo con un handshake recente. Se l'adattatore è attivo ma l'handshake non è disponibile, il pannello lo segnala e mantiene la possibilità di disconnettere. L'IP pubblico viene consultato tramite un endpoint esterno quando l'adattatore risulta attivo.
 - Non è implementato un Kill Switch dedicato; la funzionalità non deve essere descritta come protezione garantita contro la perdita del tunnel.
 
 ## Limiti aperti
