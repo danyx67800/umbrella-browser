@@ -88,5 +88,8 @@
     "portable": {
       "artifactName": "Umbrella-${version}-portable.${ext}"
     }
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2"
   }
 }
