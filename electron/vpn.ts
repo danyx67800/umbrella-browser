@@ -62,6 +62,31 @@ export function hasRecentWireGuardHandshake(timestamp: number, now = Date.now())
   return ageSeconds >= 0 && ageSeconds <= 300;
 }
 
+export type WireGuardTunnelAssessment = {
+  connected: boolean;
+  handshakeVerified: boolean;
+  connectionStalled: boolean;
+};
+
+export function assessWireGuardTunnel(input: {
+  serviceRunning: boolean;
+  adapterUp: boolean;
+  handshakeTimestamp: number;
+  startedAt: number;
+  now?: number;
+}): WireGuardTunnelAssessment {
+  const now = input.now ?? Date.now();
+  if (!input.serviceRunning) {
+    return { connected: false, handshakeVerified: false, connectionStalled: false };
+  }
+  const handshakeVerified = hasRecentWireGuardHandshake(input.handshakeTimestamp, now);
+  const connected = handshakeVerified || input.adapterUp;
+  const connectionStalled = !connected
+    && input.startedAt > 0
+    && now - input.startedAt >= 45_000;
+  return { connected, handshakeVerified, connectionStalled };
+}
+
 const COUNTRIES: VpnCountry[] = [
   { code: 'it', name: 'Italia', flag: '🇮🇹' },
   { code: 'de', name: 'Germania', flag: '🇩🇪' },
@@ -508,14 +533,19 @@ export class WireGuardVpnManager {
       handshake = parseLatestHandshake(stdout);
     } catch { /* Adapter state remains available when wg.exe needs elevated access. */ }
     const now = Date.now();
-    const handshakeVerified = hasRecentWireGuardHandshake(handshake, now);
     const adapterUp = await this.tunnelAdapterUp();
-    // An active adapter is a valid signal that the tunnel service has configured
-    // the interface, but it does not prove that the remote peer has handshaken.
-    const connected = handshakeVerified || adapterUp;
     const selected = profiles.find((profile) => profile.id === activeProfileId) ?? null;
     const metadata = await this.activeMetadata();
-    const connectionStalled = !connected && metadata.startedAt > 0 && now - metadata.startedAt >= 45_000;
+    // A configured adapter keeps the disconnect action available, but only a
+    // recent peer handshake is a verified remote connection.
+    const assessment = assessWireGuardTunnel({
+      serviceRunning: true,
+      adapterUp,
+      handshakeTimestamp: handshake,
+      startedAt: metadata.startedAt,
+      now
+    });
+    const { connected, handshakeVerified, connectionStalled } = assessment;
     const warnings: string[] = [];
     if (selected && !selected.routesIPv4) warnings.push('Il profilo non instrada tutto il traffico IPv4.');
     if (selected && !selected.routesIPv6) warnings.push('Il profilo non include una route IPv6 predefinita: il traffico IPv6 potrebbe non passare nel tunnel.');
