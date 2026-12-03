@@ -293,7 +293,12 @@ export class WireGuardVpnManager {
         const raw = this.profileProtector.decrypt(await fs.readFile(encryptedPath));
         parseWireGuardConfig(raw);
         // A previous interrupted migration may have left the old plaintext copy.
-        await fs.rm(legacyPath, { force: true }).catch(() => undefined);
+        try {
+          await fs.rm(legacyPath, { force: true });
+        } catch {
+          this.unencryptedProfileCount += 1;
+          this.profileStorageWarning = 'Un profilo VPN è cifrato, ma la vecchia copia in chiaro non può essere rimossa. Chiudi eventuali processi che la usano e riavvia Umbrella.';
+        }
         return { configPath: encryptedPath, encrypted: true };
       }
       try {
@@ -320,14 +325,19 @@ export class WireGuardVpnManager {
 
     try {
       await this.writeEncryptedProfileConfig(encryptedPath, raw);
-      // Delete plaintext only after the encrypted file has been written and verified.
-      await fs.rm(legacyPath);
-      return { configPath: encryptedPath, encrypted: true };
     } catch {
       this.unencryptedProfileCount += 1;
       this.profileStorageWarning = 'Un profilo VPN legacy non ha potuto essere cifrato. La copia originale è stata conservata e resta utilizzabile.';
       return { configPath: legacyPath, encrypted: false };
     }
+    // Delete plaintext only after the encrypted file has been written and verified.
+    try {
+      await fs.rm(legacyPath);
+    } catch {
+      this.unencryptedProfileCount += 1;
+      this.profileStorageWarning = 'Il profilo VPN è stato cifrato, ma la vecchia copia in chiaro non può essere rimossa. Chiudi eventuali processi che la usano e riavvia Umbrella.';
+    }
+    return { configPath: encryptedPath, encrypted: true };
   }
 
   private async findWireGuard() {
@@ -554,10 +564,10 @@ export class WireGuardVpnManager {
     if (connected && !handshakeVerified) warnings.push('L’interfaccia WireGuard è attiva, ma non è disponibile un handshake recente. Umbrella non può confermare la raggiungibilità del server: verifica l’IP pubblico e le route del profilo.');
     if (connectionStalled) warnings.push('Il servizio è avviato ma l’interfaccia non è attiva dopo 45 secondi. Controlla il profilo o scegli un altro server, poi interrompi il tentativo.');
     if (this.profileStorageWarning) warnings.push(this.profileStorageWarning);
-    // The public IP is checked only while the WireGuard interface is active.
-    // Drop cached values as soon as the adapter is down, even if the service lingers.
-    if (!connected) this.clearPublicIpCache();
-    const externalIp = connected ? await this.readPublicIp() : null;
+    // Query the public IP only after a recent peer handshake. An active adapter
+    // without a handshake does not prove that traffic is reaching the VPN server.
+    if (!handshakeVerified) this.clearPublicIpCache();
+    const externalIp = handshakeVerified ? await this.readPublicIp() : null;
     return {
       supported, installed: true, state: connected ? 'connected' : 'connecting', connected, handshakeVerified, connectionStalled,
       profiles: profiles.map(({ configPath: _path, encrypted: _encrypted, ...profile }) => profile), activeProfileId,
