@@ -148,9 +148,8 @@ export class UmbrellaService {
 
     this.controller.onNavigation((tab) => {
       this.recordVisit(tab);
-      void this.applyStoredPermissions(tab.url);
     });
-    for (const tab of this.controller.listTabs()) void this.applyStoredPermissions(tab.url);
+    await this.migrateSitePermissions();
     this.controller.onStateChange(() => { /* pages poll getState */ });
     this.startSuspensionTimer();
     this.discord.sync({
@@ -300,37 +299,42 @@ export class UmbrellaService {
     return engine.match({ url: input.url, sourceUrl: input.sourceUrl, resourceType: input.resourceType }).blocked;
   }
 
-  private async applyStoredPermissions(url: string) {
-    if (!this.controller || !url) return;
-    let origin: string;
-    try {
-      const parsed = new URL(url);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
-      origin = parsed.origin;
-    } catch { return; }
-    const permissions = getDatabase().settings.sitePermissions[origin];
-    if (!permissions) return;
-    for (const [permission, allowed] of Object.entries(permissions)) {
-      if (typeof allowed !== 'boolean') continue;
-      await this.controller.setPermission(origin, permission, allowed).catch(() => false);
+  /**
+   * Site permissions used to be stored by Umbrella and re-applied on every
+   * navigation, which fought changes made in chrome://settings. Hand the saved
+   * choices to Chromium's own permission store once and let it own them.
+   */
+  private async migrateSitePermissions() {
+    if (!this.controller) return;
+    const db = getDatabase();
+    const entries = Object.entries(db.settings.sitePermissions);
+    if (entries.length === 0) return;
+    for (const [origin, permissions] of entries) {
+      for (const [permission, allowed] of Object.entries(permissions)) {
+        if (typeof allowed !== 'boolean') continue;
+        await this.controller.setPermission(origin, permission, allowed).catch(() => false);
+      }
     }
+    db.settings.sitePermissions = {};
+    saveDatabase();
   }
 
-  private setSitePermission(origin: string, permission: string, allowed: boolean | null) {
-    let normalized: string;
-    try {
-      const parsed = new URL(origin);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-      normalized = parsed.origin;
-    } catch { return false; }
-    const db = getDatabase();
-    const current = (db.settings.sitePermissions[normalized] ?? {}) as Record<string, boolean | undefined>;
-    if (allowed === null) delete current[permission];
-    else current[permission] = allowed;
-    if (Object.keys(current).length === 0) delete db.settings.sitePermissions[normalized];
-    else db.settings.sitePermissions[normalized] = current as (typeof db.settings.sitePermissions)[string];
-    saveDatabase();
-    void this.controller?.setPermission(normalized, permission, allowed);
+  private async openSiteSettings(origin?: string) {
+    if (!this.controller) return false;
+    let target = 'chrome://settings/content/all';
+    if (origin) {
+      try {
+        const parsed = new URL(origin);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+        target = `chrome://settings/content/siteDetails?site=${encodeURIComponent(parsed.origin)}`;
+      } catch { return false; }
+    }
+    await this.controller.openTab(target);
+    return true;
+  }
+
+  private openWindowsVpnSettings() {
+    openWithSystem('ms-settings:network-vpn');
     return true;
   }
 
@@ -411,7 +415,6 @@ export class UmbrellaService {
     }
     saveDatabase();
     if ('adBlockEnabled' in patch) void this.controller?.setAdBlockEnabled(db.settings.adBlockEnabled);
-    if ('sitePermissions' in patch) void this.applyStoredPermissions(this.controller?.getActiveTab()?.url ?? '');
     this.discord.sync({
       discordActivityEnabled: db.settings.discordActivityEnabled,
       discordClientId: db.settings.discordClientId
@@ -831,12 +834,9 @@ export class UmbrellaService {
         if (changed) await this.restartBrowser();
         return changed;
       }
-      case 'setSitePermission': return this.setSitePermission(
-        String(params.origin ?? ''),
-        String(params.permission ?? ''),
-        params.allowed === null || params.allowed === undefined ? null : params.allowed === true
-      );
       case 'getAdBlockStats': return this.getAdBlockStats(String(params.tabId ?? ''));
+      case 'openSiteSettings': return this.openSiteSettings(typeof params.origin === 'string' && params.origin ? params.origin : undefined);
+      case 'openWindowsVpnSettings': return this.openWindowsVpnSettings();
       case 'openPanel': return this.openPanel(typeof params.section === 'string' ? params.section : undefined);
       case 'openTab': return this.openTab(String(params.url ?? ''));
       case 'activateTab': return this.controller?.activateTab(String(params.id ?? '')) ?? false;

@@ -21,7 +21,7 @@ scritto in `%LOCALAPPDATA%\Umbrella\runtime\ipc.json` a ogni avvio.
 
 | Percorso | Accesso |
 | --- | --- |
-| `GET /ui/*` | solo richieste same-origin; CSP, `frame-ancestors 'none'`, `X-Frame-Options: DENY` |
+| `GET /ui/*` | solo richieste same-origin; CSP e `X-Frame-Options: DENY`. Le pagine `?embed=` accettano come ancestor solo pagine `chrome://` (`frame-ancestors 'self' chrome:`) e non inviano `X-Frame-Options` |
 | `GET /ui/config.json` | solo same-origin: nega (`403`) se `Sec-Fetch-Site` è cross-site o se l'`Origin` non è quello della shell |
 | `POST /rpc` | token obbligatorio (`401` se errato); `Origin` assente o uguale all'origin loopback (`403` altrimenti) |
 

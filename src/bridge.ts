@@ -109,6 +109,8 @@ export const shell = {
   disconnectVpn: () => rpc<{ ok: boolean; message: string }>('disconnectVpn'),
   removeVpnProfile: (profileId: string) => rpc<{ ok: boolean; message: string }>('removeVpnProfile', { profileId }),
   openVpnProvider: (target: 'wireguard' | 'proton') => rpc<boolean>('openVpnProvider', { target }),
+  openSiteSettings: (origin?: string) => rpc<boolean>('openSiteSettings', { origin }),
+  openWindowsVpnSettings: () => rpc<boolean>('openWindowsVpnSettings'),
   openDiscordDeveloperPortal: () => rpc<boolean>('openDiscordDeveloperPortal'),
   getUpdateState: () => rpc<UpdateState>('getUpdateState'),
   checkForUpdates: () => rpc<UpdateState>('checkForUpdates'),
@@ -173,21 +175,6 @@ export async function activeTab(): Promise<ActiveTabInfo | null> {
     return { id: tab.id, url: tab.url, origin, incognito: tab.incognito };
   } catch {
     return null;
-  }
-}
-
-export type SitePermissionName = 'media' | 'geolocation' | 'notifications' | 'clipboard-read' | 'midiSysex';
-
-/**
- * Chromium stores these per origin and the shell sets them through the
- * protocol, so camera, microphone, location, notifications, clipboard and
- * MIDI are all enforced by the browser itself.
- */
-export async function applySitePermission(origin: string, permission: SitePermissionName, allowed: boolean | null) {
-  try {
-    return await rpc<boolean>('setSitePermission', { origin, permission, allowed });
-  } catch {
-    return false;
   }
 }
 

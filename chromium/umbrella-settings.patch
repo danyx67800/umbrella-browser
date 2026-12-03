@@ -1,0 +1,44 @@
+diff --git a/chrome/browser/resources/settings/privacy_page/privacy_page.html b/chrome/browser/resources/settings/privacy_page/privacy_page.html
+index 71101c5..18f2ad2 100644
+--- a/chrome/browser/resources/settings/privacy_page/privacy_page.html
++++ b/chrome/browser/resources/settings/privacy_page/privacy_page.html
+@@ -46,3 +46,23 @@
+       <div>${this.dbdDeletionConfirmationToastLabel_}</div>
+     </cr-toast>
+   </settings-section>
++  <settings-section page-title="Umbrella">
++    <div class="settings-box first">
++      <div class="start">
++        <div class="title">Blocco annunci e tracker</div>
++        <div class="secondary">Impostazioni del motore Umbrella, applicate dal processo del browser.</div>
++      </div>
++    </div>
++    <iframe src="http://127.0.0.1:47821/ui/panel.html?embed=privacy"
++        title="Impostazioni privacy di Umbrella"
++        style="border: 0; display: block; height: 480px; width: 100%;"></iframe>
++    <div class="settings-box">
++      <div class="start">
++        <div class="title">VPN</div>
++        <div class="secondary">Connessione WireGuard e impostazioni VPN di Windows.</div>
++      </div>
++    </div>
++    <iframe src="http://127.0.0.1:47821/ui/panel.html?embed=vpn"
++        title="Impostazioni VPN di Umbrella"
++        style="border: 0; display: block; height: 640px; width: 100%;"></iframe>
++  </settings-section>
+diff --git a/chrome/browser/ui/webui/settings/settings_ui.cc b/chrome/browser/ui/webui/settings/settings_ui.cc
+index 1437a64..469758e 100644
+--- a/chrome/browser/ui/webui/settings/settings_ui.cc
++++ b/chrome/browser/ui/webui/settings/settings_ui.cc
+@@ -270,6 +270,11 @@ SettingsUI::SettingsUI(content::WebUI* web_ui)
+       network::mojom::CSPDirectiveName::WorkerSrc,
+       "worker-src blob: chrome://resources 'self';");
+ 
++  // Umbrella embeds its privacy and VPN settings from the loopback shell.
++  html_source->OverrideContentSecurityPolicy(
++      network::mojom::CSPDirectiveName::FrameSrc,
++      "frame-src 'self' chrome: http://127.0.0.1:47821;");
++
+   AddSettingsPageUIHandler(std::make_unique<AppearanceHandler>(web_ui));
+ 
+ #if BUILDFLAG(IS_CHROMEOS)

@@ -67,6 +67,8 @@ npm run verify:engine   # avvio headless del motore reale, senza toccare il prof
 
 `npm start -- https://esempio.com` apre un URL nel browser; se Umbrella è già in esecuzione il link viene inoltrato all'istanza attiva. `npm run dist` prepara la cartella portable in `dist/Umbrella`.
 
+Per avere le sezioni Privacy e VPN dentro `chrome://settings` serve un motore compilato con la patch descritta in [chromium/README.md](chromium/README.md). La shell usa la porta fissa `47821` per farsi incorporare; se è occupata si ferma con un errore esplicito.
+
 ## Funzioni
 
 ### Nuova scheda
@@ -84,14 +86,17 @@ Preferiti e cronologia restano l'archivio Umbrella, visibile nel pannello, con r
 ### Blocco annunci e tracker
 Il motore di filtri (**Ghostery**, lo stesso della 0.4.11 Electron) gira **nel processo che governa il browser**. `npm run adblock:build` compila EasyList ed EasyPrivacy in `data/adblock-engine.bin` (137.069 righe, circa 5 MB); all'avvio la shell lo deserializza e intercetta le richieste HTTP(S) con `Fetch.requestPaused`, decidendo blocco o proseguimento. Dal pannello Privacy puoi disattivare la protezione per tutto il browser o per l'origine corrente. I conteggi per scheda e i domini principali sono tenuti dal controller; i totali finiscono nel database. Le regole cosmetiche (nascondere elementi nella pagina) non sono applicate: richiederebbero iniezione di CSS e non fanno parte di questa integrazione.
 
+### Impostazioni dentro Chromium
+Con un motore compilato dalla patch [`chromium/umbrella-settings.patch`](chromium/README.md), la pagina **Privacy e sicurezza** di `chrome://settings` mostra una sezione **Umbrella** con i controlli del blocco annunci e il pannello VPN. La sezione carica le pagine `?embed=privacy` e `?embed=vpn` servite dalla shell; la shell accetta di essere incorniciata solo da pagine `chrome://` (in pratica `chrome://settings`) e solo per quelle pagine. La porta UI predefinita è **47821**, perché l'URL è noto al build di Chromium. Senza quella build le stesse funzioni restano nel pannello Umbrella.
+
 ### Privacy per sito
-Fotocamera/microfono, posizione, notifiche, lettura appunti e MIDI usano il **permesso nativo di Chromium** per origine (`Browser.setPermission`, Chiedi/Consenti/Blocca). Le scelte sono conservate nel database Umbrella e riapplicate a ogni navigazione dell'origine. Nelle schede private le eccezioni per sito non si applicano.
+Fotocamera/microfono, posizione, notifiche, lettura appunti e MIDI sono **impostazioni native di Chromium**: si gestiscono da `chrome://settings/content/all` o dalla pagina dei dettagli del singolo sito. Il pannello Privacy si limita ad aprire quelle pagine. Al primo avvio le vecchie scelte salvate nella 0.4.11 vengono versate una volta nei permessi di Chromium e poi rimosse dal database Umbrella, così le modifiche fatte nelle impostazioni native non vengono sovrascritte. Nelle schede private le eccezioni per sito non si applicano.
 
 ### Estensioni
 Umbrella non ne ha bisogno, ma puoi aggiungere estensioni Manifest V3 da cartella o dal Chrome Web Store (il CRX viene scaricato dalla shell, estratto e caricato come cartella); l'aggiunta richiede il riavvio del motore, che la shell esegue da sola.
 
 ### VPN WireGuard
-Invariata: pannello VPN, importazione `.conf`, gestione del servizio WireGuard, verifica dell'handshake e avviso sulle route IPv4/IPv6. Richiede il client ufficiale WireGuard e i privilegi di amministratore al momento della connessione. Nessun server Umbrella: il profilo arriva dal provider. Dettagli in [VPN_SETUP.md](VPN_SETUP.md).
+Pannello VPN, importazione `.conf`, gestione del servizio WireGuard, verifica dell'handshake e avviso sulle route IPv4/IPv6. Richiede il client ufficiale WireGuard e i privilegi di amministratore al momento della connessione. Nessun server Umbrella: il profilo arriva dal provider. Con la patch Chromium il pannello compare anche nella sezione **Umbrella** di `chrome://settings/privacy`; Chromium non ha un'API VPN su Windows, quindi la connessione resta gestita da Windows e da WireGuard. Dettagli in [VPN_SETUP.md](VPN_SETUP.md).
 
 ### Discord Activity
 Invariata: Application ID configurabile, presenza "Naviga con Umbrella" senza URL né titoli. La connessione RPC vive nella shell Node, non nel browser.
@@ -142,7 +147,7 @@ La shell ascolta solo su `127.0.0.1`, richiede il token generato a ogni avvio e 
 - `npm test`: 77 test superati.
 - `npm run build`: pagine `newtab` e `panel` compilate in `ui/`.
 - `npm run adblock:build`: 137.069 righe di filtro compilate in 5,2 MB.
-- `npm run verify:engine`: 20/20 controlli end-to-end sul motore reale, senza estensione.
+- `npm run verify:engine`: 21/21 controlli end-to-end sul motore reale, senza estensione.
 - `npm start -- --diagnose`: motore, profilo, interfaccia, filtri e stato IPC.
 
 Le prove che richiedono un PC Windows con ungoogled-chromium installato sono descritte in [BUILD_STATUS.md](BUILD_STATUS.md).

@@ -10,8 +10,8 @@ import '../styles/panel.css';
 import VpnPanel from '../components/VpnPanel.tsx';
 import { translate } from '../i18n.ts';
 import {
-  activeTab, adBlockStats, applySitePermission, getAdBlockSettings, installLegacyBridge,
-  setAdBlockSettings, shell, type AdBlockSettings, type BridgeState, type ImportBrowserInfo, type SitePermissionName
+  activeTab, adBlockStats, getAdBlockSettings, installLegacyBridge,
+  setAdBlockSettings, shell, type AdBlockSettings, type BridgeState, type ImportBrowserInfo
 } from '../bridge.ts';
 import type { UpdateState } from '../../runtime/releases.ts';
 
@@ -170,19 +170,10 @@ function Downloads({ state }: { state: BridgeState }) {
   );
 }
 
-const PERMISSIONS: { id: SitePermissionName; label: string }[] = [
-  { id: 'media', label: 'Fotocamera e microfono' },
-  { id: 'geolocation', label: 'Posizione' },
-  { id: 'notifications', label: 'Notifiche' },
-  { id: 'clipboard-read', label: 'Lettura appunti' },
-  { id: 'midiSysex', label: 'Dispositivi MIDI' }
-];
-
-function Privacy({ state }: { state: BridgeState }) {
+function Privacy({ embedded = false }: { embedded?: boolean }) {
   const [adblock, setAdblock] = useState<AdBlockSettings | null>(null);
   const [stats, setStats] = useState({ blocked: 0, topDomains: [] as { domain: string; count: number }[] });
   const [tab, setTab] = useState<{ id: string; origin: string | null; incognito: boolean } | null>(null);
-  const [feedback, setFeedback] = useState('');
 
   const load = useCallback(async () => {
     setAdblock(await getAdBlockSettings());
@@ -201,7 +192,6 @@ function Privacy({ state }: { state: BridgeState }) {
 
   const origin = tab?.origin ?? null;
   const excluded = Boolean(origin && adblock?.excludedOrigins.includes(origin));
-  const permissions = origin ? state.settings.sitePermissions[origin] ?? {} : {};
 
   return (
     <>
@@ -232,29 +222,52 @@ function Privacy({ state }: { state: BridgeState }) {
           <p className="panel-muted">{stats.blocked} richieste bloccate su questa scheda. {stats.topDomains.map((item) => `${item.domain} (${item.count})`).join(' · ')}</p>
         ) : <p className="panel-muted">Apri un sito per vedere e modificare la protezione.</p>}
       </Card>
-      <Card title="Permessi per sito">
-        {!origin && <p className="panel-muted">I permessi si applicano all’origine del sito aperto nella scheda attiva.</p>}
-        {origin && PERMISSIONS.map((permission) => (
-          <label className="panel-setting" key={permission.id}>
-            <span>{permission.label}</span>
-            <select
-              value={permissions[permission.id] === true ? 'allow' : permissions[permission.id] === false ? 'block' : 'ask'}
-              onChange={async (event) => {
-                const value = event.target.value;
-                const allowed = value === 'ask' ? null : value === 'allow';
-                const applied = await applySitePermission(origin, permission.id, allowed);
-                setFeedback(applied ? '' : `${permission.label}: Chromium non ha accettato questa impostazione, usa il prompt del browser.`);
-              }}
-            >
-              <option value="ask">Chiedi</option>
-              <option value="allow">Consenti</option>
-              <option value="block">Blocca</option>
-            </select>
-          </label>
-        ))}
-        {feedback && <p className="panel-feedback">{feedback}</p>}
-      </Card>
+      {!embedded && <Card title="Permessi per sito">
+        {origin ? (
+          <>
+            <p className="panel-muted">
+              Fotocamera, microfono, posizione, notifiche, appunti e MIDI per {new URL(origin).hostname} sono gestiti dalle impostazioni di Chromium.
+            </p>
+            <div className="panel-actions">
+              <button className="button-primary" onClick={() => void shell.openSiteSettings(origin)}>
+                <Settings size={14} /> Apri impostazioni del sito
+              </button>
+              <button className="button-quiet" onClick={() => void shell.openSiteSettings()}>
+                Tutte le impostazioni dei siti
+              </button>
+            </div>
+          </>
+        ) : (
+          <p className="panel-muted">Apri un sito per gestirne i permessi nelle impostazioni di Chromium.</p>
+        )}
+      </Card>}
     </>
+  );
+}
+
+function Embedded({ section }: { section: string }) {
+  useEffect(() => {
+    installLegacyBridge();
+    document.body.classList.add('panel-embedded');
+    return () => document.body.classList.remove('panel-embedded');
+  }, []);
+
+  return (
+    <div className="panel-shell panel-embed">
+      <main className="panel-content">
+        {section === 'vpn' ? (
+          <>
+            <VpnPanel language="it" />
+            <Card title="VPN di Windows">
+              <p className="panel-muted">Chromium non ha impostazioni VPN: la connessione è gestita da Windows e dal client WireGuard.</p>
+              <button className="button-quiet" onClick={() => void shell.openWindowsVpnSettings()}>
+                <ExternalLink size={14} /> Apri impostazioni VPN di Windows
+              </button>
+            </Card>
+          </>
+        ) : <Privacy embedded />}
+      </main>
+    </div>
   );
 }
 
@@ -545,8 +558,18 @@ function Panel() {
         {state && section === 'bookmarks' && <Bookmarks state={state} refresh={refresh} />}
         {state && section === 'history' && <History state={state} refresh={refresh} />}
         {state && section === 'downloads' && <Downloads state={state} />}
-        {state && section === 'privacy' && <Privacy state={state} />}
-        {state && section === 'vpn' && <VpnPanel language={language} />}
+        {state && section === 'privacy' && <Privacy />}
+        {state && section === 'vpn' && (
+          <>
+            <VpnPanel language={language} />
+            <Card title="VPN di Windows">
+              <p className="panel-muted">Chromium non ha impostazioni VPN: la connessione è gestita da Windows e dal client WireGuard.</p>
+              <button className="button-quiet" onClick={() => void shell.openWindowsVpnSettings()}>
+                <ExternalLink size={14} /> Apri impostazioni VPN di Windows
+              </button>
+            </Card>
+          </>
+        )}
         {state && section === 'import' && <ImportData refresh={refresh} />}
         {state && section === 'settings' && <SettingsSection state={state} refresh={refresh} />}
         {state && section === 'about' && <About state={state} refresh={refresh} />}
@@ -555,4 +578,7 @@ function Panel() {
   );
 }
 
-createRoot(document.getElementById('root')!).render(<Panel />);
+const embedSection = new URLSearchParams(window.location.search).get('embed');
+createRoot(document.getElementById('root')!).render(
+  embedSection ? <Embedded section={embedSection} /> : <Panel />
+);

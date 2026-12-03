@@ -12,7 +12,8 @@ Il progetto non usa più Electron e non usa un'estensione.
 | `npm run build` | pagine `newtab` e `panel` compilate in `ui/` |
 | `npm run adblock:build` | 137.069 righe da EasyList (2,0 MB) + EasyPrivacy (1,5 MB), 5,2 MB serializzati |
 | `npm run engine:install` | ungoogled-chromium 158.0.8127.88 portable scaricato ed estratto |
-| `npm run verify:engine` | 20/20 controlli end-to-end superati |
+| `npm run verify:engine` | 21/21 controlli end-to-end superati |
+| `chromium/umbrella-settings.patch` | scritta sui sorgenti 158.0.8127.88, **non compilata qui** |
 
 `verify:engine` avvia la shell con `--headless` e una cartella dati temporanea,
 quindi non tocca il profilo dell'utente. Controlla, contro il motore reale:
@@ -22,21 +23,38 @@ quindi non tocca il profilo dell'utente. Controlla, contro il motore reale:
 3. motore di filtri presente in `data/adblock-engine.bin`;
 4. shell in ascolto solo su `127.0.0.1`, con token di sessione;
 5. rifiuto (`401`) di una RPC con token errato;
-6. `/ui/config.json` leggibile in same-origin e negato (`403`) a un'altra origine;
-7. versione shell 0.4.11 e versione del motore (`Browser.getVersion`);
-8. porta DevTools stantia ignorata: il profilo di prova contiene un
-   `DevToolsActivePort` con una porta morta e l'avvio usa comunque la nuova;
-9. nessuna estensione Umbrella tra i target del browser;
-10. reindirizzamento di una nuova scheda `chrome://newtab` alla pagina Umbrella;
-11. rendering della nuova scheda (`Nuova scheda — Umbrella`);
-12. apertura del pannello via RPC (`/ui/panel.html#settings`);
-13. rendering del pannello con i dati della shell (`Preferiti`, `Cronologia`, …);
-14. apertura di una scheda via shell (`openTab`);
-15. blocco di una richiesta pubblicitaria nel processo del browser
+6. `/ui/config.json` leggibile in same-origin;
+7. `/ui/config.json` negato (`403`) a un'altra origine;
+8. versione shell 0.4.11;
+9. motore avviato dal controller (`Browser.getVersion`);
+10. porta DevTools stantia ignorata: il profilo di prova contiene un
+    `DevToolsActivePort` con una porta morta e l'avvio usa comunque la nuova;
+11. nessuna estensione Umbrella tra i target del browser;
+12. reindirizzamento di una nuova scheda `chrome://newtab` alla pagina Umbrella;
+13. rendering della nuova scheda (`Nuova scheda — Umbrella`);
+14. apertura del pannello via RPC (`/ui/panel.html#settings`);
+15. rendering del pannello con i dati della shell (`Preferiti`, `Cronologia`, …);
+16. apertura di una scheda via shell (`openTab`);
+17. blocco di una richiesta pubblicitaria nel processo del browser
     (`pagead2.googlesyndication.com`, 1 bloccata su 1);
-16. permesso per sito impostato da Chromium (`geolocation=deny` su `https://example.com`);
-17. sospensione di una scheda con `Page.setWebLifecycleState` (`frozen=true`);
-18. chiusura pulita del motore e della shell (`exit 0`).
+18. pagina `?embed=privacy` servita a `chrome://settings` con
+    `frame-ancestors 'self' chrome:` e senza `X-Frame-Options`;
+19. sezione privacy incorporata renderizzata (card `Blocco annunci`);
+20. sospensione di una scheda con `Page.setWebLifecycleState` (`frozen=true`);
+21. chiusura pulita del motore e della shell (`exit 0`).
+
+## Integrazione in chrome://settings
+
+`chromium/umbrella-settings.patch` aggiunge alla pagina Privacy e sicurezza una
+sezione Umbrella con due iframe verso la shell (blocco annunci e VPN). La patch
+tocca `privacy_page.html` e `settings_ui.cc` e va applicata al sorgente
+Chromium 158.0.8127.88 prima della compilazione. I passi sono in
+[chromium/README.md](chromium/README.md).
+
+Quella parte **non è stata compilata né vista in esecuzione** in questo
+ambiente: la verifica copre il lato shell (pagine embed, header, rendering,
+porta fissa), non il build di Chromium. La conferma visiva dentro
+`chrome://settings` va fatta dopo la compilazione.
 
 ## Avvio e diagnosi
 
@@ -50,9 +68,14 @@ quindi non tocca il profilo dell'utente. Controlla, contro il motore reale:
   nell'errore della shell.
 - Le schede ripristinate che puntano ancora alle vecchie pagine
   `chrome-extension://…` vengono portate sulle pagine `ui/` servite da Umbrella.
+- La shell usa la porta UI fissa **47821** per farsi incorporare da
+  `chrome://settings`. Se è occupata si ferma con un errore esplicito;
+  `UMBRELLA_UI_PORT=0` è riservato a test e sviluppo.
 
 ## Verifiche che restano manuali
 
+- Compilazione della patch Chromium e resa della sezione Umbrella dentro
+  `chrome://settings/privacy` (iframe, CSP, tema chiaro/scuro).
 - Aspetto della nuova scheda e del pannello in una finestra normale sul PC di
   destinazione (la shell e il rendering sono stati provati anche in modalità
   finestra con un profilo temporaneo).
@@ -69,7 +92,8 @@ quindi non tocca il profilo dell'utente. Controlla, contro il motore reale:
 ## Note
 
 - Il repository non include il motore: va installato con `npm run engine:install`
-  o indicato con `UMBRELLA_CHROMIUM`.
+  o indicato con `UMBRELLA_CHROMIUM`. Per la sezione in `chrome://settings`
+  serve il motore compilato con la patch.
 - Il build scaricato è `ungoogled-chromium 158.0.8127.88-1.1` (x64, portable).
 - La cartella dati usata dai test è temporanea (`UMBRELLA_DATA_DIR`); i dati
   reali restano in `%LOCALAPPDATA%\Umbrella`.

@@ -60,17 +60,27 @@ const MIME_TYPES: Record<string, string> = {
   '.woff2': 'font/woff2'
 };
 
-const HTML_CSP = [
+const HTML_CSP_BASE = [
   "default-src 'self'",
   "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: https:",
   "font-src 'self' data:",
   "connect-src 'self'",
-  "frame-ancestors 'none'",
   "base-uri 'none'",
   "form-action 'none'"
 ].join('; ');
+
+/**
+ * The embedded settings live in chrome://settings. Only pages opened with
+ * ?embed= may be framed, and only by a chrome:// page; everything else keeps
+ * the clickjacking protection.
+ */
+function htmlCsp(framable: boolean) {
+  return `${HTML_CSP_BASE}; frame-ancestors ${framable ? "'self' chrome:" : "'none'"}`;
+}
+
+export const DEFAULT_UI_PORT = 47821;
 
 export function readIpcState(path = ipcStatePath()): IpcState | null {
   try {
@@ -130,7 +140,7 @@ function normalizeOrigin(value: string | undefined) {
   return (value ?? '').replace(/\/$/, '');
 }
 
-function serveUiFile(root: string, requestPath: string, response: ServerResponse) {
+function serveUiFile(root: string, requestPath: string, response: ServerResponse, framable = false) {
   let relative: string;
   try {
     relative = decodeURIComponent(requestPath);
@@ -171,10 +181,12 @@ function serveUiFile(root: string, requestPath: string, response: ServerResponse
     'content-length': size,
     'cache-control': extension === '.html' ? 'no-store' : 'public, max-age=3600',
     'x-content-type-options': 'nosniff',
-    'referrer-policy': 'no-referrer',
-    'x-frame-options': 'DENY'
+    'referrer-policy': 'no-referrer'
   };
-  if (mime.startsWith('text/html')) headers['content-security-policy'] = HTML_CSP;
+  if (mime.startsWith('text/html')) {
+    headers['content-security-policy'] = htmlCsp(framable);
+    if (!framable) headers['x-frame-options'] = 'DENY';
+  }
   response.writeHead(200, headers);
   response.end(readFileSync(target));
 }
@@ -190,6 +202,8 @@ export async function startIpcServer(options: IpcServerOptions): Promise<IpcServ
     // Same-origin pages send an Origin on POST; the command line client sends
     // the loopback origin explicitly. No Origin also means a local client.
     const sameOrigin = !requestOrigin || requestOrigin === selfOrigin;
+    // chrome://settings may load the ?embed= pages; all other origins are rejected.
+    const settingsOrigin = requestOrigin === 'chrome://settings';
 
     if (request.method === 'OPTIONS') {
       if (!sameOrigin) return sendJson(response, 403, { error: 'Origin non consentita.' });
@@ -220,8 +234,11 @@ export async function startIpcServer(options: IpcServerOptions): Promise<IpcServ
     }
 
     if (url.pathname.startsWith(UI_PREFIX)) {
-      if (!sameOrigin) return sendJson(response, 403, { error: 'Origin non consentita.' });
-      return serveUiFile(options.uiRoot, url.pathname.slice(UI_PREFIX.length), response);
+      const framable = url.searchParams.has('embed');
+      if (!sameOrigin && !(settingsOrigin && framable)) {
+        return sendJson(response, 403, { error: 'Origin non consentita.' });
+      }
+      return serveUiFile(options.uiRoot, url.pathname.slice(UI_PREFIX.length), response, framable);
     }
 
     if (url.pathname !== '/rpc') return sendJson(response, 404, { error: 'Not found' });
@@ -242,8 +259,18 @@ export async function startIpcServer(options: IpcServerOptions): Promise<IpcServ
   });
 
   port = await new Promise<number>((resolvePort, reject) => {
-    server.once('error', reject);
-    server.listen(options.port ?? 0, '127.0.0.1', () => {
+    // Chromium's settings page embeds this UI from a fixed loopback origin, so
+    // the port must be knowable at build time. UMBRELLA_UI_PORT=0 keeps random
+    // ports for tests and development.
+    const requestedPort = options.port ?? Number(process.env.UMBRELLA_UI_PORT ?? DEFAULT_UI_PORT);
+    server.once('error', (error: NodeJS.ErrnoException) => {
+      if (error.code === 'EADDRINUSE') {
+        reject(new Error(`La porta UI ${requestedPort} è occupata: chiudi l'altra istanza di Umbrella o imposta UMBRELLA_UI_PORT.`));
+        return;
+      }
+      reject(error);
+    });
+    server.listen(requestedPort, '127.0.0.1', () => {
       const address = server.address();
       if (address && typeof address === 'object') resolvePort(address.port);
       else reject(new Error('Indirizzo IPC non disponibile.'));

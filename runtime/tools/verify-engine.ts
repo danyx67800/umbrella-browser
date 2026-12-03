@@ -67,7 +67,7 @@ async function main() {
   mkdirSync(join(dataDirectory, 'profile'), { recursive: true });
   writeFileSync(join(dataDirectory, 'profile', 'DevToolsActivePort'), '1\n/devtools/browser/stale\n', 'utf8');
   const child = spawn(process.execPath, [join(installationRoot(), 'runtime', 'cli.ts'), '--headless'], {
-    env: { ...process.env, UMBRELLA_DATA_DIR: dataDirectory, UMBRELLA_CHROMIUM: engine },
+    env: { ...process.env, UMBRELLA_DATA_DIR: dataDirectory, UMBRELLA_CHROMIUM: engine, UMBRELLA_UI_PORT: '0' },
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true
   });
@@ -214,11 +214,39 @@ async function main() {
   }
   record('blocco annunci nel processo del browser', adStats.blocked > 0, `${adStats.blocked} bloccate su ${adStats.requests} richieste`);
 
-  const applied = await rpc<boolean>('setSitePermission', { origin: 'https://example.com', permission: 'geolocation', allowed: false });
-  const afterPermission = await rpc<RpcState>('getState');
-  record('permessi per sito impostati da Chromium',
-    applied && afterPermission.settings.sitePermissions['https://example.com']?.geolocation === false,
-    `applied=${applied}`);
+  const embedResponse = await fetch(`${uiOrigin}/ui/panel.html?embed=privacy`, {
+    headers: { origin: 'chrome://settings' }
+  }).catch(() => null);
+  const embedCsp = embedResponse?.headers.get('content-security-policy') ?? '';
+  record('pagina privacy incorporabile solo da chrome://settings',
+    Boolean(embedResponse?.ok) && embedCsp.includes("frame-ancestors 'self' chrome:") && !embedResponse?.headers.get('x-frame-options'),
+    `HTTP ${embedResponse?.status ?? 0}`);
+
+  const embedOpened = await rpc<boolean>('openTab', { url: `${uiOrigin}/ui/panel.html?embed=privacy` });
+  let embedTab: RpcState['tabs'][number] | undefined;
+  for (let attempt = 0; attempt < 40 && !embedTab; attempt += 1) {
+    await sleep(250);
+    const current = await rpc<RpcState>('getState');
+    embedTab = current.tabs.find((tab) => tab.url.includes('embed=privacy'));
+  }
+  const embedSession = embedTab
+    ? (await cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId: embedTab.id, flatten: true })).sessionId
+    : '';
+  if (embedSession) await cdp.send('Runtime.enable', {}, embedSession);
+  let embedText = '';
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    if (!embedSession) break;
+    const evaluated = await cdp.send<{ result?: { value?: string } }>('Runtime.evaluate', {
+      expression: 'document.body.innerText.slice(0, 200)',
+      returnByValue: true
+    }, embedSession).catch(() => ({ result: {} as { value?: string } }));
+    embedText = evaluated.result?.value ?? '';
+    if (embedText.toLowerCase().includes('blocco annunci')) break;
+    await sleep(250);
+  }
+  record('sezione privacy incorporata nella pagina di Chromium',
+    embedOpened && Boolean(embedTab) && embedText.toLowerCase().includes('blocco annunci'),
+    embedText.slice(0, 60) || 'testo vuoto');
 
   if (exampleTab) {
     const frozen = await rpc<boolean>('suspendTab', { id: exampleTab.id });

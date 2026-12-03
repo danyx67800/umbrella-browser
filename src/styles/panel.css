@@ -70,6 +70,25 @@
 .panel-nav button.active { background: rgba(111, 136, 233, 0.2); color: #fff; }
 .panel-nav-refresh { margin-top: auto; opacity: 0.72; }
 
+.panel-shell.panel-embed {
+  display: block;
+  min-height: 0;
+}
+
+.panel-shell.panel-embed .panel-content {
+  padding: 0;
+  max-height: none;
+  overflow: visible;
+}
+
+.page-panel.panel-embedded {
+  background: transparent;
+}
+
+.page-panel.panel-embedded .panel-card {
+  margin-bottom: 10px;
+}
+
 .panel-content {
   display: flex;
   flex-direction: column;

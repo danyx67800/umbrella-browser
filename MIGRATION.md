@@ -71,10 +71,11 @@ l'unica modifica delle importazioni.
 | Blocco annunci e tracker | **Mantenuta** | Motore Ghostery nel processo del browser, `Fetch.requestPaused`; liste EasyList/EasyPrivacy compilate in `data/adblock-engine.bin` |
 | Conteggio richieste bloccate e domini | **Mantenuta** | Contatori per scheda nel controller, totali nel database |
 | Eccezioni per sito | **Mantenuta** | Decise dal motore usando l'origine della pagina |
-| Permessi per sito (fotocamera/microfono, posizione, notifiche) | **Mantenuta** | `Browser.setPermission` per origine, riapplicato a ogni navigazione |
+| Permessi per sito (fotocamera/microfono, posizione, notifiche) | **Nativa** | Impostazioni di Chromium (`chrome://settings/content/all`); le vecchie scelte vengono versate una volta nel permission store e non vengono più riapplicate |
 | Permessi appunti e MIDI | **Mantenuta** | `clipboardReadWrite` e `midiSysex` sono permessi del protocollo |
 | Sospensione schede inattive | **Mantenuta** | Stessa politica; congelamento con `Page.setWebLifecycleState` |
-| VPN WireGuard (import `.conf`, servizio, handshake) | **Mantenuta** | `runtime/vpn.ts`, invariato |
+| VPN WireGuard (import `.conf`, servizio, handshake) | **Mantenuta** | `runtime/vpn.ts`, invariato; con la patch Chromium il pannello compare anche in `chrome://settings/privacy` |
+| Privacy e VPN dentro `chrome://settings` | **Aggiunta (patch Chromium)** | `chromium/umbrella-settings.patch` per la 158.0.8127.88; richiede un build del sorgente e la porta UI 47821 |
 | Discord Activity | **Mantenuta** | `runtime/discord-presence.ts`, invariato |
 | Importazione da altri browser | **Mantenuta** | Stesso rilevatore e stessa lettura su copie temporanee |
 | Browser predefinito su Windows | **Mantenuta** | ProgID + Capabilities + `ms-settings:defaultapps`, verifica `UserChoice` |
@@ -122,7 +123,7 @@ l'unica modifica delle importazioni.
 - `npm run build` — pagine `newtab` e `panel` compilate in `ui/`.
 - `npm run adblock:build` — 137.069 righe di filtro compilate in 5,2 MB
   (EasyList 2,0 MB + EasyPrivacy 1,5 MB).
-- `npm run verify:engine` — 20/20 controlli end-to-end su ungoogled-chromium 158:
+- `npm run verify:engine` — 21/21 controlli end-to-end su ungoogled-chromium 158:
   avvio headless, token, nuova scheda servita da Umbrella senza estensione,
   reindirizzamento di `chrome://newtab`, rendering di nuova scheda e pannello,
   apertura scheda, navigazione, blocco di una richiesta pubblicitaria,
