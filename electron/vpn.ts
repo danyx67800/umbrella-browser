@@ -434,6 +434,21 @@ export class WireGuardVpnManager {
     }
   }
 
+  private async assertActiveTunnelDirectoryClean() {
+    const stalePaths = [
+      join(this.activeDirectory, `${TUNNEL_NAME}.conf`),
+      join(this.activeDirectory, `${TUNNEL_NAME}.conf.dpapi`)
+    ];
+    for (const stalePath of stalePaths) {
+      try {
+        await fs.access(stalePath);
+        throw new Error('È presente un file di configurazione VPN temporaneo precedente. Disconnetti WireGuard e verifica la cartella vpn/active prima di riprovare.');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+      }
+    }
+  }
+
   private async cleanupInactiveTunnelFiles() {
     if (this.connectionAttemptInProgress) return;
     const removals = await Promise.allSettled([
@@ -670,6 +685,7 @@ export class WireGuardVpnManager {
     // The service was positively confirmed stopped, so stale working files can
     // be removed before starting a new connection.
     await this.cleanupInactiveTunnelFiles();
+    await this.assertActiveTunnelDirectoryClean();
     this.connectionAttemptInProgress = true;
     const activeConfigPath = join(this.activeDirectory, `${TUNNEL_NAME}.conf.dpapi`);
     try {
@@ -679,7 +695,13 @@ export class WireGuardVpnManager {
       // WireGuard for Windows natively accepts .conf.dpapi files. The DPAPI
       // machine scope allows its Local System tunnel service to decrypt the
       // file, while no plaintext working config is written to disk.
-      await writeWireGuardDpapiConfig(activeConfigPath, rawConfig, TUNNEL_NAME, this.tunnelConfigProtector);
+      try {
+        await writeWireGuardDpapiConfig(activeConfigPath, rawConfig, TUNNEL_NAME, this.tunnelConfigProtector);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : 'Errore DPAPI sconosciuto.';
+        this.lastError = `Impossibile proteggere la configurazione temporanea per WireGuard: ${detail.slice(0, 220)}`;
+        return { ok: false, message: this.lastError };
+      }
       try {
         await this.runElevated(executable, ['/installtunnelservice', activeConfigPath]);
         await fs.writeFile(this.activeMetadataPath, JSON.stringify({ id: profileId, startedAt: Date.now() }), { encoding: 'utf8', mode: 0o600 });
