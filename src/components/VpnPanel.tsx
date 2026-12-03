@@ -255,7 +255,7 @@ export default function VpnPanel({ language }: { language: LanguageCode }) {
       <div className="vpn-details-grid">
         <div className="vpn-detail-card">
           <span><Globe2 size={13} /> {t('IP pubblico')}</span>
-          <strong>{status?.externalIp ?? (isTunnelActive ? t('Verifica in corso…') : t('Non connessa'))}</strong>
+          <strong>{status?.externalIp ?? (isConnected ? t('Verifica in corso…') : isUnverified ? t('Handshake non verificato') : t('Non connessa'))}</strong>
         </div>
         <div className="vpn-detail-card">
           <span><ShieldCheck size={13} /> {t('Protocollo')}</span>
