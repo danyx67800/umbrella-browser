@@ -2123,7 +2123,9 @@ registerAppIpcHandler('backup:export', async (event) => {
   if (!safeStorage.isEncryptionAvailable()) {
     return { ok: false, message: 'La crittografia di Windows non è disponibile: impossibile creare un backup cifrato.' };
   }
+  const storedVpnProfiles = await getVpnManager().listProfiles();
   const vpnProfiles = await getVpnManager().exportProfilesForBackup();
+  const skippedVpnProfiles = Math.max(0, storedVpnProfiles.length - vpnProfiles.length);
   const { createBackup, serializeBackup } = await import('./backup');
   logStartupTiming('backup module loaded');
   const backup = createBackup({
@@ -2143,7 +2145,7 @@ registerAppIpcHandler('backup:export', async (event) => {
     writeFileSync(target.filePath, serializeBackup(backup, (plain) => safeStorage.encryptString(plain).toString('base64')));
     return {
       ok: true,
-      message: `Backup cifrato salvato: ${backup.bookmarks.length} preferiti, ${backup.history.length} voci di cronologia, ${backup.vpnProfiles.length} profili VPN.`
+      message: `Backup cifrato salvato: ${backup.bookmarks.length} preferiti, ${backup.history.length} voci di cronologia, ${backup.vpnProfiles.length} profili VPN.${skippedVpnProfiles ? ` Avviso: ${skippedVpnProfiles} profili VPN non leggibili sono stati esclusi dal backup.` : ''}`
     };
   } catch (error) {
     console.error('[Umbrella] Could not write the backup:', error);
@@ -2207,11 +2209,16 @@ registerAppIpcHandler('backup:import', async (event) => {
   ) as unknown as AppSettings;
 
   let importedProfiles = 0;
+  let vpnImportWarning = '';
   if (backup.vpnProfiles.length) {
     try {
       importedProfiles = await getVpnManager().importProfilesFromBackup(backup.vpnProfiles);
+      if (importedProfiles < backup.vpnProfiles.length) {
+        vpnImportWarning = `${backup.vpnProfiles.length - importedProfiles} profili VPN non validi o non importabili sono stati saltati.`;
+      }
     } catch (error) {
       console.error('[Umbrella] Could not import VPN profiles from the backup:', error);
+      vpnImportWarning = error instanceof Error ? error.message : 'I profili VPN non sono stati importati.';
     }
   }
 
@@ -2219,7 +2226,7 @@ registerAppIpcHandler('backup:import', async (event) => {
   emitState();
   return {
     ok: true,
-    message: `Backup importato: ${backup.bookmarks.length} preferiti, ${backup.history.length} voci di cronologia, ${importedProfiles} profili VPN.`
+    message: `Backup importato: ${backup.bookmarks.length} preferiti, ${backup.history.length} voci di cronologia, ${importedProfiles} profili VPN.${vpnImportWarning ? ` Avviso: ${vpnImportWarning}` : ''}`
   };
 });
 
