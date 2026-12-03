@@ -4,7 +4,7 @@
 
 - Product version in `package.json`: **0.5.0-dev.1** (development build; not a stable release).
 - Active development branch: `development/umbrella-0.5`.
-- Target release: **0.5.0**, not yet versioned or published.
+- Target stable release: **0.5.0**, not yet published; the current package version is a development pre-release.
 - Product target: Windows 10/11 x64.
 - Runtime architecture: Electron + Chromium `WebContentsView`, React and TypeScript.
 
@@ -31,18 +31,20 @@ This verifies the baseline commit, not the current 0.5 development branch.
 - [x] Route VPN backup export and restore through the profile manager.
 - [x] Remove stale plaintext tunnel working files after Windows confirms the service has stopped.
 - [x] Preserve temporary VPN files when the Windows service state is unknown.
-- [x] Upload NSIS and portable packages as a downloadable CI artifact.
-- [x] Generate a full npm audit report and a second report excluding development dependencies; attach both to the CI artifact.
+- [x] Build the NSIS installer and portable package on Windows.
+- [x] Upload Windows packages and dependency audit reports as separate CI artifacts.
+- [x] Confirm the latest full Windows CI: npm ci, typecheck, unit tests, dependency audits, NSIS/portable packaging and artifact upload all pass.
+- [x] Confirm the production/runtime dependency audit reports zero advisories.
 - [ ] Review high/critical build-tool advisories and apply compatible fixes where available.
-- [ ] Run the full CI suite on the latest development branch.
 - [ ] Verify encrypted profile migration and tunnel lifecycle on Windows 10/11.
 - [ ] Verify NSIS and portable packages.
 - [ ] Complete an end-to-end pass of all existing browser features.
 
 ## Known limitations and release notes
 
-- The active WireGuard service still requires a temporary plaintext working configuration in `vpn/active`. It is removed during normal disconnect. Cleanup after power loss, forced termination or a Windows crash still requires runtime verification.
+- The active WireGuard service still requires a temporary plaintext working configuration in `vpn/active`. It is removed during normal disconnect or at the next status check after Windows confirms the service is stopped. Cleanup after power loss, forced termination or a Windows crash still needs manual runtime verification.
 - No dedicated VPN kill switch is implemented.
+- The latest npm audit reports 8 advisories in the development/build dependency tree (1 critical, 1 high, 6 moderate) and 0 in the production/runtime tree. The critical/high items are in build-time `cross-spawn` and `tar`; compatible fixes and Electron Builder compatibility need review before changing the lockfile.
 - End-to-end GUI tests are not yet part of CI.
 - Windows installer signing still requires a certificate or signing identity; see [docs/CODE_SIGNING.md](docs/CODE_SIGNING.md).
 - The historical Git tag `v0.4.11` resolves to the older 0.4.6 source snapshot even though `main` now contains the synchronized 0.4.11 source. Do not move or rewrite a published tag silently; create the next release tag from the reviewed release commit.
