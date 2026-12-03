@@ -406,20 +406,16 @@ export class WireGuardVpnManager {
       const { stdout } = await execFileAsync('sc.exe', ['query', SERVICE_NAME], { windowsHide: true, timeout: 5000 });
       return parseWireGuardServiceRunning(stdout);
     } catch (error) {
-      const commandError = error as NodeJS.ErrnoException & { stderr?: string; stdout?: string };
+      const commandError = error as NodeJS.ErrnoException & { stderr?: string; stdout?: string; status?: unknown };
       const detail = `${commandError.message ?? ''} ${commandError.stderr ?? ''} ${commandError.stdout ?? ''}`;
       // ERROR_SERVICE_DOES_NOT_EXIST (1060) is a definitive "not installed".
-      if (commandError.code === 1060 || /\\b1060\\b|does not exist as an installed service|non esiste come servizio installato/i.test(detail)) {
+      if (String(commandError.code) === '1060' || commandError.status === 1060 || /\b1060\b|does not exist as an installed service|non esiste come servizio installato/i.test(detail)) {
         return false;
       }
       // A timeout, missing system executable or other query failure is unknown,
       // not proof that the tunnel is stopped. Never delete its working config.
       return null;
     }
-  }
-
-  private async serviceRunning() {
-    return (await this.serviceState()) === true;
   }
 
   private async cleanupInactiveTunnelFiles() {
