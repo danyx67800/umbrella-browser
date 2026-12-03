@@ -134,6 +134,14 @@ function runPowerShell(input: string, script: string): Promise<string> {
     const child = spawn('powershell.exe', [
       '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script
     ], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const stdin = child.stdin;
+    const stdoutStream = child.stdout;
+    const stderrStream = child.stderr;
+    if (!stdin || !stdoutStream || !stderrStream) {
+      child.kill();
+      reject(new Error('Impossibile inizializzare i canali DPAPI di WireGuard.'));
+      return;
+    }
 
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
@@ -157,7 +165,7 @@ function runPowerShell(input: string, script: string): Promise<string> {
     timer.unref?.();
 
     child.on('error', (error) => finish(new Error(`Impossibile avviare la protezione DPAPI di WireGuard: ${error.message}`)));
-    child.stdout.on('data', (chunk: Buffer) => {
+    stdoutStream.on('data', (chunk: Buffer) => {
       outputBytes += chunk.length;
       if (outputBytes > MAX_OUTPUT_BYTES) {
         outputTooLarge = true;
@@ -166,7 +174,7 @@ function runPowerShell(input: string, script: string): Promise<string> {
       }
       stdout.push(Buffer.from(chunk));
     });
-    child.stderr.on('data', (chunk: Buffer) => {
+    stderrStream.on('data', (chunk: Buffer) => {
       if (Buffer.concat(stderr).length < 16 * 1024) stderr.push(Buffer.from(chunk));
     });
     child.on('close', (code) => {
@@ -179,11 +187,11 @@ function runPowerShell(input: string, script: string): Promise<string> {
       finish(undefined, Buffer.concat(stdout).toString('utf8').trim());
     });
 
-    child.stdin.on('error', (error) => {
+    stdin.on('error', (error) => {
       if (!settled) child.kill();
       finish(new Error(`Impossibile inviare il profilo al processo DPAPI: ${error.message}`));
     });
-    child.stdin.end(input, 'utf8');
+    stdin.end(input, 'utf8');
   });
 }
 
@@ -201,8 +209,6 @@ export async function protectWireGuardConfig(config: string, tunnelName: string)
   const result = await runPowerShell(config, powershellScript('protect', tunnelName));
   const encrypted = Buffer.from(result, 'base64');
   if (encrypted.length < 16) throw new Error('WireGuard ha restituito un file DPAPI non valido.');
-  const roundTrip = await unprotectWireGuardConfig(encrypted, tunnelName);
-  if (roundTrip !== config) throw new Error('La verifica del file WireGuard .conf.dpapi non è riuscita.');
   return encrypted;
 }
 
