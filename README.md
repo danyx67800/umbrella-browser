@@ -112,7 +112,7 @@ Umbrella include un pannello per gestire un tunnel WireGuard reale tramite il cl
 
 - Installa WireGuard per Windows e importa la configurazione `.conf` dalla sezione VPN della toolbar.
 - La connessione richiede l'autorizzazione amministratore di Windows e instrada il traffico secondo le route presenti nel profilo: normalmente è una VPN di sistema, non limitata alle schede di Umbrella.
-- L'interfaccia verifica il servizio WireGuard e l'handshake del peer prima di mostrare la connessione come attiva.
+- L'interfaccia distingue il servizio e l'adattatore WireGuard attivi da una connessione verificata: lo stato confermato richiede un handshake recente del peer. Se l'adattatore è attivo ma l'handshake manca, il pannello mostra un avviso e mantiene disponibile la disconnessione.
 - La configurazione del profilo viene archiviata cifrata tramite la protezione del sistema Windows (`safeStorage`/DPAPI). I profili delle versioni precedenti vengono migrati quando la cifratura è disponibile; la copia originale viene rimossa solo dopo la verifica della copia cifrata.
 - Per avviare il servizio WireGuard, Umbrella crea un file di lavoro `.conf` nella directory `vpn/active`. Contiene temporaneamente la chiave privata ed è rimosso quando la VPN viene disconnessa; non condividere né copiare questa cartella.
 - Non è incluso un Kill Switch dedicato. Se il profilo non instrada IPv4 e IPv6, il pannello mostra un avviso: controlla la configurazione prima di navigare.
