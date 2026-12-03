@@ -1,21 +1,22 @@
 import { useEffect, useState } from 'react';
 import {
-  Bookmark, CirclePlus, Clock3, CloudDownload, EyeOff, PanelLeftClose, PanelLeftOpen,
-  Pause, Search, Settings2, Volume2, X
+  Bookmark, Clock3, CloudDownload, EyeOff, Plus, Pause, Search, Volume2, X
 } from 'lucide-react';
 import type { TabInfo } from '../../electron/preload';
 import type { SidebarItemVisibility } from '../../electron/storage';
+import type { LanguageCode } from '../../electron/languages';
+import { translate } from '../i18n';
 
 type Panel = 'home' | 'bookmarks' | 'history' | 'downloads' | 'extensions' | 'settings' | 'appearance';
-type SidebarPanel = Exclude<Panel, 'extensions' | 'appearance'>;
+type SidebarPanel = Exclude<Panel, 'home' | 'extensions' | 'appearance' | 'settings'>;
 type Props = {
+  language: LanguageCode;
   version: string;
   tabs: TabInfo[];
   activeTabId: string;
   panel: Panel;
   expanded: boolean;
   visibleItems?: SidebarItemVisibility;
-  onToggleExpanded: () => void;
   onNewTab: () => void;
   onSwitchTab: (id: string) => void;
   onCloseTab: (id: string) => void;
@@ -44,26 +45,18 @@ function TabFavicon({ tab }: { tab: TabInfo }) {
 
 export default function Sidebar(props: Props) {
   const [dragged, setDragged] = useState<string | null>(null);
-  const { version, tabs, activeTabId, panel, expanded, visibleItems, onToggleExpanded, onNewTab, onSwitchTab, onCloseTab, onMoveTab, onTabContextMenu, onPanel } = props;
+  const { language, version, tabs, activeTabId, panel, expanded, visibleItems, onNewTab, onSwitchTab, onCloseTab, onMoveTab, onTabContextMenu, onPanel } = props;
+  const t = (text: string) => translate(language, text);
   const navItems: { id: SidebarPanel; label: string; icon: typeof Bookmark }[] = [
     { id: 'bookmarks', label: 'Preferiti', icon: Bookmark },
     { id: 'history', label: 'Cronologia', icon: Clock3 },
-    { id: 'downloads', label: 'Download', icon: CloudDownload },
-    { id: 'settings', label: 'Impostazioni', icon: Settings2 }
+    { id: 'downloads', label: 'Download', icon: CloudDownload }
   ];
-  const isNavItemVisible = (id: SidebarPanel) => {
-    if (id === 'settings' || id === 'home') return true;
-    return visibleItems?.[id] !== false;
-  };
+  const isNavItemVisible = (id: SidebarPanel) => visibleItems?.[id] !== false;
 
   return (
     <aside className={`sidebar ${expanded ? 'expanded' : 'collapsed'}`}>
-      <button className="sidebar-nav-item sidebar-collapse-top" onClick={onToggleExpanded} aria-label={expanded ? 'Comprimi barra laterale' : 'Espandi barra laterale'} title={expanded ? 'Comprimi' : 'Espandi'}>
-        {expanded ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}
-        {expanded && <span>Comprimi barra</span>}
-      </button>
-
-      <div className="tab-list" role="listbox" aria-label="Schede aperte">
+      <div className="tab-list" role="listbox" aria-label={t('Schede aperte')}>
         {tabs.map((tab, index) => (
           <div
             key={tab.id}
@@ -75,7 +68,7 @@ export default function Sidebar(props: Props) {
               onTabContextMenu(tab.id, event.clientX, event.clientY);
             }}
             onAuxClick={(event) => {
-              if (event.button === 1) { event.preventDefault(); onCloseTab(tab.id); }
+              if (event.button === 1 && activeTabId === tab.id) { event.preventDefault(); onCloseTab(tab.id); }
             }}
             onDragStart={(event) => { setDragged(tab.id); event.dataTransfer.setData('text/plain', tab.id); event.dataTransfer.effectAllowed = 'move'; }}
             onDragOver={(event) => event.preventDefault()}
@@ -93,21 +86,21 @@ export default function Sidebar(props: Props) {
         ))}
       </div>
 
-      {visibleItems?.newTab !== false && <button className="new-tab-button" onClick={onNewTab} title="Nuova scheda (Ctrl+T)">
-        <CirclePlus size={17} strokeWidth={1.8} />
-        {expanded && <><span>Nuova scheda</span><kbd>Ctrl T</kbd></>}
+      {visibleItems?.newTab !== false && <button className="new-tab-button" onClick={onNewTab} title={`${t('Nuova scheda')} (Ctrl+T)`}>
+        <Plus size={17} strokeWidth={2.6} />
+        {expanded && <><span>{t('Nuova scheda')}</span><kbd>Ctrl T</kbd></>}
       </button>}
 
       <div className="sidebar-bottom">
         <div className="sidebar-divider" />
         {navItems.filter(({ id }) => isNavItemVisible(id)).map(({ id, label, icon: Icon }) => (
-          <button key={id} className={`sidebar-nav-item ${panel === id ? 'selected' : ''}`} onClick={() => onPanel(id)} title={label} aria-label={label}>
+          <button key={id} className={`sidebar-nav-item ${panel === id ? 'selected' : ''}`} onClick={() => onPanel(id)} title={t(label)} aria-label={t(label)}>
             <Icon size={17} strokeWidth={1.8} />
-            {expanded && <span>{label}</span>}
+            {expanded && <span>{t(label)}</span>}
           </button>
         ))}
         <div className="sidebar-footer">
-          {expanded && <div className="privacy-indicator">Dati sul dispositivo</div>}
+          {expanded && <div className="privacy-indicator">{t('Dati sul dispositivo')}</div>}
           {expanded && version && <span className="sidebar-version">UMBRELLA · {version}</span>}
         </div>
       </div>

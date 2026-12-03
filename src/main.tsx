@@ -7,7 +7,7 @@ import './styles/global.css';
 
 const params = new URLSearchParams(window.location.search);
 const popupType = params.get('type');
-const popup = params.get('popup') === 'toolbar' && (popupType === 'downloads' || popupType === 'adblock')
+const popup = params.get('popup') === 'toolbar' && (popupType === 'downloads' || popupType === 'adblock' || popupType === 'vpn' || popupType === 'menu')
   ? <ToolbarPopup kind={popupType} />
   : <App />;
 

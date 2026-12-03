@@ -1,11 +1,12 @@
 import { Client } from '@xhayper/discord-rpc';
+import { isValidDiscordClientId } from './discord-presence-settings.ts';
+
+export { isValidDiscordClientId } from './discord-presence-settings.ts';
 
 export type DiscordPresenceSettings = {
   discordActivityEnabled: boolean;
   discordClientId: string;
 };
-
-export const isValidDiscordClientId = (clientId: string) => /^\d{17,20}$/.test(clientId);
 
 export const buildUmbrellaActivity = () => ({
   details: 'Naviga con Umbrella',

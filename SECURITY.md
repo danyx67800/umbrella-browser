@@ -1,11 +1,11 @@
-# Note di sicurezza — UMBRELLA 0.4.0
+# Note di sicurezza — UMBRELLA 0.4.6
 
 ## Protezioni e isolamento
 
 - Le pagine remote non ricevono integrazione Node.js.
 - `contextIsolation`, `sandbox` e `webSecurity` sono abilitati; le API della UI passano attraverso il preload e IPC.
 - La navigazione web standard è limitata a HTTP/HTTPS; i popup sono gestiti dal processo principale.
-- Le sessioni private usano partizioni in memoria.
+- Le sessioni private usano partizioni in memoria; i download privati sono visibili solo in modalità privata e la sessione viene svuotata dopo la chiusura della scheda e il completamento degli eventuali download.
 - Le estensioni richiedono conferma dell'utente e possono essere caricate solo da cartelle estratte Manifest V3 nella sessione persistente normale. Installare solo estensioni attendibili.
 - Il blocco annunci usa liste di filtri scaricate e conservate in cache locale; al primo avvio necessita di rete e, se non esiste una cache valida, la protezione può non essere disponibile.
 
@@ -26,8 +26,17 @@
 - Umbrella non modifica le chiavi protette `UserChoice` e non tenta di forzare il browser predefinito. Windows richiede all'utente di confermare la scelta.
 - Il controllo dello stato verifica separatamente le associazioni effettive HTTP e HTTPS.
 
+## VPN WireGuard
+
+- Il renderer non può scegliere liberamente percorsi o avviare processi: importa profili tramite dialogo nativo e invoca azioni IPC controllate dal processo principale.
+- La configurazione è limitata a direttive WireGuard dichiarative; direttive personalizzate come `PostUp` e `PostDown` vengono rifiutate.
+- Il file WireGuard contiene una chiave privata e viene memorizzato localmente nella directory dati dell'app. Trattalo come una credenziale: non condividerlo e rimuovi il profilo quando non serve più.
+- Attivazione e disattivazione invocano il client ufficiale WireGuard con elevazione amministrativa di Windows. Le route effettive dipendono dal profilo importato.
+- La presenza del servizio non basta per dichiarare la VPN connessa: Umbrella richiede un handshake WireGuard recente. L'IP pubblico è consultato tramite un endpoint esterno solo dopo l'handshake.
+- Non è implementato un Kill Switch dedicato; la funzionalità non deve essere descritta come protezione garantita contro la perdita del tunnel.
+
 ## Limiti aperti
 
-Mancano ancora: UI completa di certificati/interstitial di sicurezza, gestione granulare persistente dei permessi per origine, eccezioni per sito dell'ad blocker, aggiornamento programmato dei filtri, safe browsing, cifratura del profilo, updater firmato, audit di penetrazione e test runtime automatizzati su Windows.
+Restano da valutare: UI completa per certificati/interstitial di sicurezza, aggiornamento programmato dei filtri, safe browsing, cifratura del profilo, firma degli installer/aggiornamenti, audit di penetrazione e test runtime automatizzati su Windows.
 
 Prima della distribuzione pubblica, seguire la checklist ufficiale di sicurezza Electron: https://www.electronjs.org/docs/latest/tutorial/security

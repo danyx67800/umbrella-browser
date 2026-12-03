@@ -1,4 +1,5 @@
 export type StartPageClockPosition = 'center' | 'top-left' | 'top-right';
+export type StartPageSearchIcon = 'umbrella' | 'search';
 
 export type SidebarItemVisibility = {
   newTab: boolean;
@@ -17,18 +18,21 @@ export type ToolbarItemVisibility = {
   adBlock: boolean;
   incognito: boolean;
   extensions: boolean;
+  vpn: boolean;
   privacy: boolean;
   performanceMode: boolean;
 };
 
-export const DEFAULT_START_PAGE_CLOCK_COLOR = '#f7f8ff';
+export const DEFAULT_ACCENT_COLOR = '#6F88E9';
+export const DEFAULT_START_PAGE_CLOCK_COLOR = '#FFFFFF';
+export const DEFAULT_START_PAGE_SEARCH_ICON: StartPageSearchIcon = 'umbrella';
 export const DEFAULT_START_PAGE_FOOTER_TEXT = 'Meno rumore. Più spazio alle cose che contano.';
 export const MAX_START_PAGE_FOOTER_TEXT_LENGTH = 160;
 export const DEFAULT_SIDEBAR_ITEM_VISIBILITY: SidebarItemVisibility = {
   newTab: true,
-  bookmarks: true,
-  history: true,
-  downloads: true
+  bookmarks: false,
+  history: false,
+  downloads: false
 };
 export const DEFAULT_TOOLBAR_ITEM_VISIBILITY: ToolbarItemVisibility = {
   sidebarToggle: true,
@@ -38,10 +42,11 @@ export const DEFAULT_TOOLBAR_ITEM_VISIBILITY: ToolbarItemVisibility = {
   bookmark: true,
   downloads: true,
   adBlock: true,
-  incognito: true,
-  extensions: true,
+  incognito: false,
+  extensions: false,
+  vpn: false,
   privacy: true,
-  performanceMode: true
+  performanceMode: false
 };
 
 function toRecord(value: unknown): Record<string, unknown> {
@@ -83,6 +88,7 @@ export function sanitizeToolbarItemVisibility(
     adBlock: readBoolean(saved, 'adBlock', fallback.adBlock),
     incognito: readBoolean(saved, 'incognito', fallback.incognito),
     extensions: readBoolean(saved, 'extensions', fallback.extensions),
+    vpn: readBoolean(saved, 'vpn', fallback.vpn),
     privacy: readBoolean(saved, 'privacy', fallback.privacy),
     performanceMode: readBoolean(saved, 'performanceMode', fallback.performanceMode)
   };
@@ -94,6 +100,13 @@ export function sanitizeStartPageClockPosition(
 ): StartPageClockPosition {
   if (value === 'center' || value === 'top-left' || value === 'top-right') return value;
   return fallback;
+}
+
+export function sanitizeStartPageSearchIcon(
+  value: unknown,
+  fallback: StartPageSearchIcon = DEFAULT_START_PAGE_SEARCH_ICON
+): StartPageSearchIcon {
+  return value === 'umbrella' || value === 'search' ? value : fallback;
 }
 
 export function sanitizeHexColor(value: unknown, fallback: string) {

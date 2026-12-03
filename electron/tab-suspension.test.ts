@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { shouldSuspendTab, type SuspendableTab } from './tab-suspension.ts';
+import { effectiveTabSuspendMinutes, shouldSuspendTab, tabsToSuspendForMemory, type SuspendableTab } from './tab-suspension.ts';
 
 const tab = (overrides: Partial<SuspendableTab> = {}): SuspendableTab => ({
   id: 'tab-2',
@@ -29,4 +29,24 @@ test('does not suspend disabled, new-tab, unsafe, or recently active tabs', () =
   assert.equal(shouldSuspendTab(tab({ url: '' }), 'tab-1', 5, 60 * 60_000), false);
   assert.equal(shouldSuspendTab(tab({ url: 'file:///secret' }), 'tab-1', 5, 60 * 60_000), false);
   assert.equal(shouldSuspendTab(tab({ inactiveSince: 60_000 }), 'tab-1', 5, 5 * 60_000), false);
+});
+
+test('picks the oldest idle background tabs when memory is low', () => {
+  const tabs = [
+    tab({ id: 'active', inactiveSince: 0 }),
+    tab({ id: 'old', inactiveSince: 1 }),
+    tab({ id: 'recent', inactiveSince: 9_000 }),
+    tab({ id: 'audible', audible: true, inactiveSince: 2 }),
+    tab({ id: 'private', incognito: true, inactiveSince: 3 }),
+    tab({ id: 'loading', loading: true, inactiveSince: 4 })
+  ];
+  assert.deepEqual(tabsToSuspendForMemory(tabs, 'active', 2).map((item) => item.id), ['old', 'recent']);
+  assert.deepEqual(tabsToSuspendForMemory(tabs, 'active', 0), []);
+});
+
+test('performance mode applies a five-minute suspension threshold without delaying a shorter preference', () => {
+  assert.equal(effectiveTabSuspendMinutes(0, true), 5);
+  assert.equal(effectiveTabSuspendMinutes(60, true), 5);
+  assert.equal(effectiveTabSuspendMinutes(2, true), 2);
+  assert.equal(effectiveTabSuspendMinutes(0, false), 0);
 });
