@@ -69,7 +69,12 @@ test('parses WireGuard Windows service state and peer handshake timestamps', () 
   assert.equal(parseWireGuardServiceRunning('STATO : 1  STOPPED'), false);
   assert.equal(parseWireGuardServiceRunning('STATE : 1 STOPPED'), false);
   assert.equal(parseWireGuardServiceState('STATO : 1  STOPPED'), false);
+  assert.equal(parseWireGuardServiceState('STATE : 2  START_PENDING'), true);
+  assert.equal(parseWireGuardServiceState('STATE : 3  STOP_PENDING'), true);
   assert.equal(parseWireGuardServiceState('STATE : 4  RUNNING'), true);
+  assert.equal(parseWireGuardServiceState('STATE : 5  CONTINUE_PENDING'), true);
+  assert.equal(parseWireGuardServiceState('STATE : 6  PAUSE_PENDING'), true);
+  assert.equal(parseWireGuardServiceState('STATE : 7  PAUSED'), true);
   assert.equal(parseWireGuardServiceState('output incompleto'), null);
   assert.equal(parseWireGuardServiceState('errore generico'), null);
   assert.equal(parseLatestHandshake('peer-key\t1760000000\r\n'), 1760000000);
