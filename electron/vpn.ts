@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { protectWireGuardConfig, unprotectWireGuardConfig } from './wireguard-dpapi';
+import { nativeWireGuardTunnelConfigProtector, writeWireGuardDpapiConfig, type WireGuardTunnelConfigProtector } from './wireguard-dpapi';
 
 const execFileAsync = promisify(execFile);
 const TUNNEL_NAME = 'UmbrellaVPN';
@@ -51,15 +51,7 @@ export type VpnProfileProtector = {
   decrypt(encrypted: Buffer): string;
 };
 
-export type WireGuardTunnelConfigProtector = {
-  protect(config: string, tunnelName: string): Promise<Buffer>;
-  unprotect(encrypted: Buffer, tunnelName: string): Promise<string>;
-};
 
-const nativeTunnelConfigProtector: WireGuardTunnelConfigProtector = {
-  protect: protectWireGuardConfig,
-  unprotect: unprotectWireGuardConfig
-};
 
 export type VpnBackupProfile = {
   name: string;
@@ -253,7 +245,7 @@ export class WireGuardVpnManager {
     environment: NodeJS.ProcessEnv = process.env,
     profileProtector: VpnProfileProtector | null = null,
     serviceStateReader: (() => Promise<boolean | null> | boolean | null) | null = null,
-    tunnelConfigProtector: WireGuardTunnelConfigProtector = nativeTunnelConfigProtector
+    tunnelConfigProtector: WireGuardTunnelConfigProtector = nativeWireGuardTunnelConfigProtector
   ) {
     this.root = join(root, 'vpn');
     this.profilesDirectory = join(this.root, 'profiles');
@@ -675,6 +667,9 @@ export class WireGuardVpnManager {
       return { ok: false, message: 'Non riesco a verificare lo stato del servizio WireGuard. Non avvio un secondo tunnel per evitare conflitti.' };
     }
 
+    // The service was positively confirmed stopped, so stale working files can
+    // be removed before starting a new connection.
+    await this.cleanupInactiveTunnelFiles();
     this.connectionAttemptInProgress = true;
     const activeConfigPath = join(this.activeDirectory, `${TUNNEL_NAME}.conf.dpapi`);
     try {
@@ -684,10 +679,7 @@ export class WireGuardVpnManager {
       // WireGuard for Windows natively accepts .conf.dpapi files. The DPAPI
       // machine scope allows its Local System tunnel service to decrypt the
       // file, while no plaintext working config is written to disk.
-      const encryptedConfig = await this.tunnelConfigProtector.protect(rawConfig, TUNNEL_NAME);
-      const roundTrip = await this.tunnelConfigProtector.unprotect(encryptedConfig, TUNNEL_NAME);
-      if (roundTrip !== rawConfig) throw new Error('Verifica del file DPAPI WireGuard non riuscita.');
-      await fs.writeFile(activeConfigPath, encryptedConfig, { mode: 0o600, flag: 'wx' });
+      await writeWireGuardDpapiConfig(activeConfigPath, rawConfig, TUNNEL_NAME, this.tunnelConfigProtector);
       try {
         await this.runElevated(executable, ['/installtunnelservice', activeConfigPath]);
         await fs.writeFile(this.activeMetadataPath, JSON.stringify({ id: profileId, startedAt: Date.now() }), { encoding: 'utf8', mode: 0o600 });
