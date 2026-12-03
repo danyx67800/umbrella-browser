@@ -1125,6 +1125,10 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 .vpn-status-card::after { position: absolute; top: -55px; right: -52px; width: 130px; height: 130px; border: 1px solid var(--border-subtle); border-radius: 50%; content: ''; pointer-events: none; }
 .vpn-status-card.is-stalled { border-color: rgba(230,188,112,.32); background: radial-gradient(ellipse at 50% 0%, rgba(230,188,112,.12), transparent 62%), var(--bg-surface); }
 .vpn-status-card.is-connected { border-color: rgba(110,214,172,.28); background: radial-gradient(ellipse at 50% 0%, rgba(110,214,172,.13), transparent 62%), var(--bg-surface); }
+.vpn-status-card.is-unverified { border-color: rgba(230,188,112,.34); background: radial-gradient(ellipse at 50% 0%, rgba(230,188,112,.13), transparent 62%), var(--bg-surface); }
+.vpn-status-card.is-unverified .vpn-status-orbit { border-color: rgba(230,188,112,.38); color: var(--warning); background: rgba(230,188,112,.09); }
+.vpn-status-card.is-unverified .vpn-status-orbit-inner { border-color: rgba(230,188,112,.28); color: var(--warning); }
+.vpn-status-card.is-unverified .vpn-status-caption i { background: var(--warning); }
 .vpn-status-orbit { display: grid; place-items: center; width: 72px; height: 72px; margin: 0 auto 9px; border: 1px solid var(--accent-border); border-radius: 50%; background: radial-gradient(circle, var(--accent-soft) 0%, rgba(130,153,255,.025) 67%); box-shadow: 0 0 0 7px rgba(130,153,255,.035), 0 0 34px rgba(108,132,235,.10); animation: vpn-orbit-breathe 3.8s ease-in-out infinite; }
 .vpn-status-card.is-connected .vpn-status-orbit { border-color: rgba(110,214,172,.35); color: var(--success); background: rgba(110,214,172,.08); }
 .vpn-status-orbit-inner { display: grid; place-items: center; width: 47px; height: 47px; border: 1px solid var(--border-strong); border-radius: 50%; background: var(--bg-surface-raised); color: var(--accent); }
