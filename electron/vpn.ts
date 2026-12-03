@@ -554,7 +554,9 @@ export class WireGuardVpnManager {
     if (connected && !handshakeVerified) warnings.push('L’interfaccia WireGuard è attiva, ma non è disponibile un handshake recente. Umbrella non può confermare la raggiungibilità del server: verifica l’IP pubblico e le route del profilo.');
     if (connectionStalled) warnings.push('Il servizio è avviato ma l’interfaccia non è attiva dopo 45 secondi. Controlla il profilo o scegli un altro server, poi interrompi il tentativo.');
     if (this.profileStorageWarning) warnings.push(this.profileStorageWarning);
-    // The public IP is checked only after the WireGuard interface is active.
+    // The public IP is checked only while the WireGuard interface is active.
+    // Drop cached values as soon as the adapter is down, even if the service lingers.
+    if (!connected) this.clearPublicIpCache();
     const externalIp = connected ? await this.readPublicIp() : null;
     return {
       supported, installed: true, state: connected ? 'connected' : 'connecting', connected, handshakeVerified, connectionStalled,
