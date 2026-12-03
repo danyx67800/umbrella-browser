@@ -34,6 +34,7 @@ export function isTrustedIpcSender(context: IpcTrustContext) {
     && context.popupWindowSender != null
     && context.sender === context.popupWindowSender;
   if (!isMainWindow && !isAllowedPopup) return false;
+  if (context.senderFrame == null || context.mainFrame == null) return false;
   if (context.senderFrame !== context.mainFrame) return false;
   return isTrustedRendererUrl(context.frameUrl, context.expectedRendererUrl);
 }
