@@ -16,6 +16,13 @@
 - La navigazione del renderer principale e del popup verso documenti esterni viene bloccata. Le schede web remote non condividono il preload dell'interfaccia.
 - Il popup toolbar può usare solo un insieme ristretto di canali IPC; l'aggiornamento delle impostazioni dal popup è limitato all'interruttore AdBlock.
 
+## Audit delle dipendenze
+
+- Verifica eseguita nella CI Windows del 3 dicembre 2026: `npm audit --omit=dev` ha riportato **0 vulnerabilità** nella dependency tree di produzione/runtime.
+- L'audit completo ha riportato **8 avvisi** nelle dipendenze di sviluppo e packaging: 1 critical (`cross-spawn`), 1 high (`tar`) e 6 moderate legati alla catena Electron Builder/`minimatch`.
+- Questi risultati riguardano il toolchain di sviluppo/build e non dimostrano una vulnerabilità nelle dipendenze runtime distribuite. Restano comunque da trattare prima di un flusso di build affidabile: in particolare, gli aggiornamenti di major di `tar` e `minimatch` devono essere verificati con una build Windows, senza usare downgrade forzati.
+- La CI conserva due report JSON distinti, uno completo e uno senza devDependencies.
+
 ## Importazione dati da browser
 
 - La scansione dei profili viene eseguita localmente nel processo principale e non carica l'elenco su servizi esterni.
@@ -45,6 +52,6 @@
 
 ## Limiti aperti
 
-Restano da valutare: UI completa per certificati/interstitial di sicurezza, aggiornamento programmato dei filtri, safe browsing, cifratura del profilo, firma degli installer/aggiornamenti, audit di penetrazione e test runtime automatizzati su Windows.
+Restano da valutare: UI completa per certificati/interstitial di sicurezza, aggiornamento programmato dei filtri, safe browsing, protezione del file temporaneo WireGuard durante l'attività del tunnel, firma degli installer/aggiornamenti, audit di penetrazione e test runtime automatizzati su Windows.
 
 Prima della distribuzione pubblica, seguire la checklist ufficiale di sicurezza Electron: https://www.electronjs.org/docs/latest/tutorial/security
