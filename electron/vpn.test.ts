@@ -69,6 +69,10 @@ test('parses WireGuard Windows service state and peer handshake timestamps', () 
   assert.equal(parseWireGuardServiceRunning('STATO : 1  STOPPED'), false);
   assert.equal(parseWireGuardServiceRunning('STATE : 1 STOPPED'), false);
   assert.equal(parseWireGuardServiceState('STATO : 1  STOPPED'), false);
+  assert.equal(parseWireGuardServiceState('STATO : 2  START_PENDING'), true);
+  assert.equal(parseWireGuardServiceState('STATO : 3  STOP_PENDING'), true);
+  assert.equal(parseWireGuardServiceState('STATE : 1  RUNNING'), null);
+  assert.equal(parseWireGuardServiceState('STATE : 4  STOPPED'), null);
   assert.equal(parseWireGuardServiceState('STATE : 2  START_PENDING'), true);
   assert.equal(parseWireGuardServiceState('STATE : 3  STOP_PENDING'), true);
   assert.equal(parseWireGuardServiceState('STATE : 4  RUNNING'), true);
