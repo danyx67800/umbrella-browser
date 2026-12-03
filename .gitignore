@@ -9,3 +9,5 @@ engine/
 .DS_Store
 Thumbs.db
 .freebuff/
+extension/_metadata/
+extension/pages/runtime-config.json
