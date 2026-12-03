@@ -1,15 +1,24 @@
 import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 
-const isWindows = process.platform === 'win32';
-const audit = spawnSync(isWindows ? 'npm.cmd' : 'npm', ['audit', '--json'], {
+const npmCli = process.env.npm_execpath;
+if (!npmCli) {
+  console.error('npm_execpath is missing. Run this script through an npm script.');
+  process.exitCode = 1;
+}
+
+const runNpm = (args) => spawnSync(process.execPath, [npmCli, ...args], {
   encoding: 'utf8',
-  shell: isWindows,
+  shell: false,
   windowsHide: true,
   maxBuffer: 20 * 1024 * 1024
 });
 
-if (audit.error) {
+const audit = npmCli ? runNpm(['audit', '--json']) : null;
+
+if (!audit) {
+  // The missing npm_execpath error was already reported above.
+} else if (audit.error) {
   console.error('Unable to run npm audit:', audit.error.message);
   process.exitCode = 1;
 } else {
@@ -39,9 +48,6 @@ if (audit.error) {
       .sort((a, b) => (rank[a[1].severity] ?? 5) - (rank[b[1].severity] ?? 5) || a[0].localeCompare(b[0]));
 
     for (const [name, vulnerability] of entries) {
-      const via = (vulnerability.via ?? []).map((item) =>
-        typeof item === 'string' ? item : item.title ?? item.name ?? 'advisory'
-      );
       const fix = vulnerability.fixAvailable === true
         ? 'fix available'
         : vulnerability.fixAvailable === false
@@ -66,14 +72,10 @@ if (audit.error) {
         (advisories.length ? ` advisories: ${advisories.join('; ')}` : '')
       );
     }
+
     // Run a second audit without development dependencies. The two reports
     // distinguish vulnerabilities in the shipped runtime tree from build tooling.
-    const runtimeAudit = spawnSync(isWindows ? 'npm.cmd' : 'npm', ['audit', '--omit=dev', '--json'], {
-      encoding: 'utf8',
-      shell: isWindows,
-      windowsHide: true,
-      maxBuffer: 20 * 1024 * 1024
-    });
+    const runtimeAudit = runNpm(['audit', '--omit=dev', '--json']);
     let runtimeReport;
     try {
       runtimeReport = JSON.parse((runtimeAudit.stdout ?? '').trim());
