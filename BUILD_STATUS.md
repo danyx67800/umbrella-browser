@@ -32,7 +32,9 @@ This verifies the baseline commit, not the current 0.5 development branch.
 - [x] Remove stale plaintext tunnel working files after Windows confirms the service has stopped.
 - [x] Preserve temporary VPN files when the Windows service state is unknown.
 - [x] Upload NSIS and portable packages as a downloadable CI artifact.
-- [ ] Run the full CI suite on the development branch.
+- [x] Generate a machine-readable npm audit report and attach it to the CI artifact.
+- [ ] Review high/critical dependency advisories and apply compatible fixes.
+- [ ] Run the full CI suite on the latest development branch.
 - [ ] Verify encrypted profile migration and tunnel lifecycle on Windows 10/11.
 - [ ] Verify NSIS and portable packages.
 - [ ] Complete an end-to-end pass of all existing browser features.
