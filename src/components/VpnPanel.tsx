@@ -4,9 +4,9 @@ import {
   CircleAlert, Download, Globe2, LoaderCircle, LockKeyhole, MapPin, Plus,
   Power, ShieldCheck, Trash2, WifiOff
 } from 'lucide-react';
-import type { VpnStatus } from '../../electron/vpn';
-import type { LanguageCode } from '../../electron/languages';
-import { translate } from '../i18n';
+import type { VpnStatus } from '../../runtime/vpn.ts';
+import type { LanguageCode } from '../../runtime/languages.ts';
+import { translate } from '../i18n.ts';
 
 type GuideStep = {
   key: string;

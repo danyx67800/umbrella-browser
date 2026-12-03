@@ -1,0 +1,51 @@
+{
+  "manifest_version": 3,
+  "name": "Umbrella",
+  "version": "0.4.11",
+  "description": "Nuova scheda, pannello, blocco annunci e privacy per sito di Umbrella, browser basato su ungoogled-chromium.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA6RNyZMq9gho5mvmGW2caB2nkeBEQp3VFQ0LMknP3dgwchoQ1XfxXRcV5u5FBGtFpSV4/ZtbEkEkZxKAKhuLpTgPB6kIs3rJmORVVRt89zsBFsQqQZOrZ3TO6YgfPJ8qa6LAsgYxHpYsg60b8SRh0XskVwPyB+LjWJeloKk01K8MZyIl92vm+Yac5kxKoXT5YnuKIILzLL2zra7+2EPfNH+6WZTsSK+y7BEAMnFRgv7o3LArhWqiuFqmofoWorMro98Np+dhZYd1VI5UGIia8SCbbtHpbjFLm4iNKdVwE2I4O5bNiMiVl2/eDjH/syb/XW9J/GErznCSd4bHPOMzHVQIDAQAB",
+  "minimum_chrome_version": "120",
+  "icons": {
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "Umbrella",
+    "default_icon": { "128": "icons/icon128.png" }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "chrome_url_overrides": {
+    "newtab": "pages/newtab.html"
+  },
+  "side_panel": {
+    "default_path": "pages/panel.html"
+  },
+  "options_ui": {
+    "page": "pages/panel.html#settings",
+    "open_in_tab": true
+  },
+  "permissions": [
+    "storage",
+    "tabs",
+    "declarativeNetRequest",
+    "declarativeNetRequestFeedback",
+    "contentSettings",
+    "sidePanel",
+    "downloads"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "<all_urls>"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "umbrella-ads",
+        "enabled": true,
+        "path": "rules/adblock.json"
+      }
+    ]
+  }
+}

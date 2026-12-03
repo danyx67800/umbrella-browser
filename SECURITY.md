@@ -1,42 +1,49 @@
-# Note di sicurezza — UMBRELLA 0.4.6
+# Sicurezza — Umbrella 0.4.11 (ungoogled-chromium)
 
-## Protezioni e isolamento
+## Superfici
 
-- Le pagine remote non ricevono integrazione Node.js.
-- `contextIsolation`, `sandbox` e `webSecurity` sono abilitati; le API della UI passano attraverso il preload e IPC.
-- La navigazione web standard è limitata a HTTP/HTTPS; i popup sono gestiti dal processo principale.
-- Le sessioni private usano partizioni in memoria; i download privati sono visibili solo in modalità privata e la sessione viene svuotata dopo la chiusura della scheda e il completamento degli eventuali download.
-- Le estensioni richiedono conferma dell'utente e possono essere caricate solo da cartelle estratte Manifest V3 nella sessione persistente normale. Installare solo estensioni attendibili.
-- Il blocco annunci usa liste di filtri scaricate e conservate in cache locale; al primo avvio necessita di rete e, se non esiste una cache valida, la protezione può non essere disponibile.
+Il fork ha tre processi distinti:
 
-## Importazione dati da browser
+1. **shell Node** (`runtime/`) — nessuna finestra, nessun contenuto web. Avvia e
+   supervisiona il browser, gestisce i file locali e i servizi (VPN, Discord).
+2. **ungoogled-chromium** — il browser vero e proprio, con la sua sandbox.
+3. **estensione companion** (`extension/`) — pagine `chrome-extension://` per
+   nuova scheda, pannello e impostazioni.
 
-- La scansione dei profili viene eseguita localmente nel processo principale e non carica l'elenco su servizi esterni.
-- Per percorsi personalizzati, la cartella viene scelta tramite il dialogo nativo Electron; il renderer riceve solo un identificatore hash e le informazioni del profilo, non il percorso assoluto.
-- L'interfaccia riceve identificatori hash per i profili, non percorsi assoluti.
-- Preferiti Chromium vengono letti dal file `Bookmarks`; preferiti e cronologia Gecko vengono letti da `places.sqlite`; la cronologia Chromium viene letta da `History`.
-- Per SQLite, Umbrella crea una copia temporanea del database e degli eventuali file `-wal`/`-shm`, interroga la copia e rimuove la cartella temporanea. Il database sorgente non viene aperto in scrittura.
-- Umbrella non legge né trasferisce password, carte di pagamento, cookie, token/sessioni di accesso, estensioni o schede aperte.
-- È consigliato chiudere il vecchio browser prima dell'importazione, per ridurre il rischio di leggere un archivio in aggiornamento.
+La shell non è un server pubblico: ascolta su `127.0.0.1`, su una porta casuale,
+e richiede il token scritto in `%LOCALAPPDATA%\Umbrella\runtime\ipc.json` a ogni
+avvio. L'unico `Origin` accettato è quello dell'estensione, il cui ID è fissato
+dalla chiave pubblica nel manifest (`ofgfjpdnapmjnabiecnnhiplgfljcljp`). Le
+richieste da altre origini ricevono `403`; un token errato `401`.
 
-## Registrazione browser predefinito Windows
+## Dati locali
 
-- Le capacità di Umbrella vengono registrate nell'hive `HKEY_CURRENT_USER`, senza richiedere privilegi amministrativi per scrivere nelle chiavi del profilo utente.
-- La registrazione crea ProgID e associazioni per HTTP/HTTPS e HTML, poi apre le impostazioni di Windows.
-- Umbrella non modifica le chiavi protette `UserChoice` e non tenta di forzare il browser predefinito. Windows richiede all'utente di confermare la scelta.
-- Il controllo dello stato verifica separatamente le associazioni effettive HTTP e HTTPS.
+| Percorso | Contenuto | Note |
+| --- | --- | --- |
+| `%LOCALAPPDATA%\Umbrella\data\browser-data.json` | preferiti, cronologia, impostazioni, sessione | scrittura atomica (file temporaneo + rename) |
+| `%LOCALAPPDATA%\Umbrella\data\vpn\profiles\*.conf` | configurazioni WireGuard | permessi `0600` |
+| `%LOCALAPPDATA%\Umbrella\profile` | profilo Chromium | cookie, cache, estensioni |
+| `%LOCALAPPDATA%\Umbrella\runtime\ipc.json` | porta e token della sessione | solo per l'utente corrente |
 
-## VPN WireGuard
+Nessun dato di navigazione lascia il dispositivo. Il controllo aggiornamenti
+contatta l'API pubblica di GitHub con la sola versione corrente; Discord Activity
+invia esclusivamente lo stato "Naviga con Umbrella", senza URL o titoli.
 
-- Il renderer non può scegliere liberamente percorsi o avviare processi: importa profili tramite dialogo nativo e invoca azioni IPC controllate dal processo principale.
-- La configurazione è limitata a direttive WireGuard dichiarative; direttive personalizzate come `PostUp` e `PostDown` vengono rifiutate.
-- Il file WireGuard contiene una chiave privata e viene memorizzato localmente nella directory dati dell'app. Trattalo come una credenziale: non condividerlo e rimuovi il profilo quando non serve più.
-- Attivazione e disattivazione invocano il client ufficiale WireGuard con elevazione amministrativa di Windows. Le route effettive dipendono dal profilo importato.
-- La presenza del servizio non basta per dichiarare la VPN connessa: Umbrella richiede un handshake WireGuard recente. L'IP pubblico è consultato tramite un endpoint esterno solo dopo l'handshake.
-- Non è implementato un Kill Switch dedicato; la funzionalità non deve essere descritta come protezione garantita contro la perdita del tunnel.
+## Cosa è cambiato rispetto alla 0.4.11 Electron
 
-## Limiti aperti
+- Le pagine web non hanno più un preload Node: girano nel browser, con la
+  sandbox di Chromium, e non possono chiamare la shell.
+- Il blocco annunci non intercetta più le richieste in-process: usa le regole
+  `declarativeNetRequest` di Chromium, applicate dal browser stesso.
+- Il backup non è più cifrato con DPAPI: è un JSON con envelope base64, quindi
+  va trattato come un file sensibile (contiene cronologia e preferiti).
+- Le finestre native sono aperte dalla shell con PowerShell; il renderer non
+  riceve percorsi arbitrari.
+- L'importazione continua a leggere una copia temporanea dei database dei
+  browser e non modifica i profili originali.
 
-Restano da valutare: UI completa per certificati/interstitial di sicurezza, aggiornamento programmato dei filtri, safe browsing, cifratura del profilo, firma degli installer/aggiornamenti, audit di penetrazione e test runtime automatizzati su Windows.
+## Segnalazioni
 
-Prima della distribuzione pubblica, seguire la checklist ufficiale di sicurezza Electron: https://www.electronjs.org/docs/latest/tutorial/security
+Apri una issue privata o scrivi al maintainer del fork indicando versione
+(`0.4.11`), motore (`npm start -- --diagnose`) e passi per riprodurre. Non
+allegare database personali né file `.conf` WireGuard: contengono chiavi private.

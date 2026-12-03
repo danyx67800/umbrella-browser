@@ -1,176 +1,134 @@
 # UMBRELLA
 
-**Umbrella 0.4.11** è un browser desktop Windows basato su Electron, Chromium, React e TypeScript. Include modalità performance, controlli privacy per sito, sospensione delle schede inattive, estensioni compatibili e una procedura iniziale multilingua con trasferimento dati browser.
+**Umbrella 0.4.11** è un browser desktop Windows basato su **ungoogled-chromium**. Non usa più Electron: il motore è un build reale di ungoogled-chromium, avviato e controllato da un processo shell Node.js tramite il DevTools Protocol, mentre l'interfaccia Umbrella (nuova scheda, pannello, impostazioni, privacy, VPN) vive in un'estensione Manifest V3 caricata dal browser.
 
-## Download
+Il numero di versione resta **0.4.11** e le funzioni del prodotto restano le stesse; cambia il modo in cui sono realizzate. Il confronto puntuale è in [MIGRATION.md](MIGRATION.md).
 
-Scarica l'ultima versione per Windows x64 dalla pagina [Releases](https://github.com/perosss03-spec/umbrella-browser/releases/latest). Scegli **Umbrella Setup** per installare il browser oppure **Umbrella portable** per avviarlo senza installazione. Le build attuali non sono firmate digitalmente; Windows potrebbe mostrare un avviso di sicurezza.
+## Architettura
 
-## Stack
+```
+Umbrella.cmd / npm start
+        │
+        ├── runtime/            shell Node 24 (nessun Electron)
+        │     ├─ cli.ts         argomenti, istanza singola, ciclo di vita
+        │     ├─ engine.ts      trova e avvia chrome.exe (ungoogled-chromium)
+        │     ├─ browser.ts     schede, navigazione, sospensione, download (CDP)
+        │     ├─ service.ts     stato, preferiti, cronologia, VPN, Discord, import
+        │     ├─ adblock.ts     compilazione delle liste in regole DNR
+        │     ├─ dialogs.ts     finestre native Windows (file, cartelle, salvataggio)
+        │     ├─ default-browser.ts  registrazione nelle app predefinite
+        │     └─ ipc.ts         RPC su 127.0.0.1 con token per l'estensione
+        │
+        ├── extension/          companion Manifest V3 (ID fisso)
+        │     ├─ background.js  blocco annunci, eccezioni per sito, pannello laterale
+        │     ├─ pages/         nuova scheda e pannello (React compilato)
+        │     └─ rules/         ruleset declarativeNetRequest da EasyList/EasyPrivacy
+        │
+        └── chrome.exe          build ungoogled-chromium (non incluso nel repo)
+```
 
-- Electron 45.4.1 / Chromium 156 / Node.js integrato 24.22.3.
-- React 19 + TypeScript 7.
-- Vite 8 + electron-vite 6.
-- `WebContentsView` per le pagine web reali, senza iframe.
-- DuckDuckGo come motore di ricerca predefinito.
-- `@ghostery/adblocker-electron` per il filtro di annunci e tracker.
+Il profilo Chromium vive in `%LOCALAPPDATA%\Umbrella\profile`; i dati Umbrella (preferiti, cronologia, impostazioni, wallpaper, profili VPN) in `%LOCALAPPDATA%\Umbrella\data`. Il database della 0.4.x Electron viene adottato automaticamente al primo avvio, senza modificare l'originale.
 
-## Requisiti e avvio
+## Requisiti
 
-- Windows 10/11 x64 per il prodotto desktop.
-- Node.js 24 LTS consigliato per lo sviluppo, npm 10+.
+- Windows 10/11 x64.
+- Node.js 24.
+- Un build Windows x64 di **ungoogled-chromium** (cartella `chrome-win`.
+
+## Avvio
 
 ```bash
 npm install
-npm run dev
+npm run build
+npm run engine:install     # scarica ungoogled-chromium portable nella cartella dati
+npm start
 ```
 
-Controlli e build:
+`npm run engine:install` scarica l'ultimo archivio portable x64 dalla release di [ungoogled-chromium-windows](https://github.com/ungoogled-software/ungoogled-chromium-windows). In alternativa indica un build già presente:
+
+```bash
+set UMBRELLA_CHROMIUM=C:\ungoogled-chromium\chrome-win\chrome.exe
+npm start
+```
+
+Controllo dello stato:
 
 ```bash
 npm run typecheck
 npm test
 npm run build
-npm run dist
+npm start -- --diagnose
+npm run verify:engine   # avvio headless del motore reale, senza toccare il profilo
 ```
 
-`npm run dist` è configurato per generare installer NSIS e pacchetto portable x64 in `release/`. La build distribuita va provata su Windows 10/11.
+`npm start -- https://esempio.com` apre un URL nel browser; se Umbrella è già in esecuzione il link viene inoltrato all'istanza attiva. `npm run dist` prepara la cartella portable in `dist/Umbrella`.
 
-## Primo avvio
+## Funzioni
 
-La procedura iniziale permette di scegliere Italiano, English, Deutsch, Français o Español; la lingua può essere cambiata anche in **Impostazioni → Aspetto e comportamento**. Include quattro passaggi:
+### Nuova scheda
+Pagina dell'estensione con orologio, ricerca DuckDuckGo, accessi rapidi indipendenti dai preferiti, wallpaper personalizzabile e testo in fondo. I bang (`!yt`, `!g`, `!wiki`, `!r`, `!gh`, `!amazon`, `!bing`, `!maps`) continuano a funzionare; i bang sconosciuti passano a DuckDuckGo. Il codice di risoluzione è lo stesso modulo `runtime/navigation.ts` della 0.4.11.
 
-1. **Importa dati**: apre la finestra di rilevamento dei browser presenti sul PC. L'utente sceglie il browser, il profilo e i dati da trasferire.
-2. **Browser predefinito**: registra Umbrella nelle app browser disponibili e apre direttamente la pagina delle app predefinite di Windows. L'utente deve selezionare Umbrella e confermare HTTP e HTTPS.
-3. **VPN (facoltativa)**: guida alla configurazione del client WireGuard e all'importazione di un profilo del provider.
-4. **Tema**: scelta tra chiaro, scuro e sistema.
+### Schede, finestre e navigazione
+Sono quelle native di ungoogled-chromium: striscia schede, menu contestuale delle schede, gruppo di schede, ricerca nella pagina, stampa, scorciatoie (`Ctrl+T`, `Ctrl+W`, `Ctrl+Shift+T`, `Ctrl+Tab`, `Ctrl+L`, `Ctrl+R`, `Ctrl+F`, `Ctrl+Shift+N` per la finestra privata). La shell resta allineata alle schede via `Target.*` del DevTools Protocol.
 
-Tutti i passaggi sono facoltativi: l'utente può continuare senza importare dati, impostare subito Umbrella come predefinito o configurare la VPN. La procedura di importazione resta disponibile anche in **Impostazioni → Trasferimento dati**.
+### Sospensione delle schede inattive
+La politica è la stessa (`runtime/tab-suspension.ts`: schede attive, private, in caricamento o con audio escluse). La shell congela le schede inattive con `Page.setWebLifecycleState` dopo il tempo scelto in **Privacy → Prestazioni** (mai, 5, 15, 30, 60 minuti; 30 di default) e le riattiva alla selezione.
 
-La configurazione iniziale viene ricordata tra gli avvii e non cancella i dati dell'utente. Dopo aver disinstallato e reinstallato la versione NSIS, la procedura viene mostrata di nuovo; la disinstallazione non elimina i dati personali. Se è già stata completata, la procedura per il browser predefinito resta disponibile in **Impostazioni → Browser predefinito** e la lingua in **Impostazioni → Aspetto e comportamento**.
+### Preferiti, cronologia e download
+Preferiti e cronologia restano l'archivio Umbrella, visibile nel pannello, con ricerca, rimozione, svuotamento, importazione/esportazione HTML e backup. I preferiti e la cronologia nativi di Chromium restano disponibili dalle sue pagine. I download sono tracciati via `Browser.downloadWillBegin`/`downloadProgress` e compaiono nel pannello con dimensione, stato e azioni (apri, mostra nel file system, annulla).
 
-## Importazione da altri browser
+### Blocco annunci e tracker
+`declarativeNetRequest` di Chromium, con una ruleset compilata a partire da **EasyList** ed **EasyPrivacy** (`npm run adblock:build`, 15.000 regole). Dal pannello Privacy puoi disattivare la protezione per tutto il browser o solo per l'origine corrente: le eccezioni diventano regole `allow` di sessione con priorità alta. Il conteggio delle richieste bloccate e i domini principali sono letti con `declarativeNetRequest.getMatchedRules`. Le regole cosmetiche (nascondere elementi nella pagina) non sono incluse: servirebbe un content script separato.
 
-Il rilevatore cerca profili locali e li raggruppa per browser. Le cartelle profilo vengono cercate nei percorsi standard di Windows.
+### Privacy per sito
+Fotocamera/microfono, posizione e notifiche usano `contentSettings` per origine (Chiedi/Consenti/Blocca), con le stesse scelte conservate nel database Umbrella. Lettura appunti e MIDI non hanno un equivalente in `contentSettings`: restano al prompt nativo di Chromium e il pannello lo dichiara. Nelle schede private le eccezioni per sito non si applicano.
 
-Browser Chromium rilevati quando i relativi profili sono presenti:
+### Estensioni
+L'estensione companion è sempre caricata. Puoi aggiungere altre estensioni Manifest V3 da cartella o dal Chrome Web Store (il CRX viene scaricato dal browser, estratto e caricato come cartella); l'aggiunta richiede il riavvio del motore, che la shell esegue da sola. Le estensioni girano con le API Chrome, quindi con più superfici di quelle disponibili in Electron.
 
-- Google Chrome (Stable, Beta, Dev e Canary).
-- Microsoft Edge (Stable, Beta, Dev e Canary).
-- Brave (Stable, Beta e Nightly).
-- Opera, Opera GX e Opera Beta.
-- Vivaldi e Vivaldi Snapshot.
-- Chromium, Yandex Browser, Arc, Sidekick, Epic Privacy Browser.
-- Comodo Dragon, Slimjet, SRWare Iron, Cent Browser, Cốc Cốc e Naver Whale.
+### VPN WireGuard
+Invariata: pannello VPN, importazione `.conf`, gestione del servizio WireGuard, verifica dell'handshake e avviso sulle route IPv4/IPv6. Richiede il client ufficiale WireGuard e i privilegi di amministratore al momento della connessione. Nessun server Umbrella: il profilo arriva dal provider. Dettagli in [VPN_SETUP.md](VPN_SETUP.md).
 
-Browser basati su Firefox/Gecko rilevati quando il profilo contiene `places.sqlite`:
+### Discord Activity
+Invariata: Application ID configurabile, presenza "Naviga con Umbrella" senza URL né titoli. La connessione RPC vive nella shell Node, non nel browser.
 
-- Mozilla Firefox e i profili Firefox registrati in `profiles.ini` (inclusi i profili separati di Beta/Developer Edition/Nightly quando registrati lì).
-- Waterfox, LibreWolf, Floorp, Zen Browser, Pale Moon, SeaMonkey e Mullvad Browser.
+### Importazione da altri browser
+Invariata: rilevamento di profili Chromium, Gecko e Preferiti di Windows, lettura su copia temporanea del database (il profilo sorgente non viene modificato), limite di 3.000 URL recenti per profilo e 5.000 voci conservate. Password, cookie, sessioni ed estensioni non vengono copiati. Si apre da **Importa dati**, con la possibilità di scegliere manualmente una cartella.
 
-È disponibile anche l'importazione dei Preferiti di Windows/Internet Explorer quando la cartella Favorites contiene file `.url`.
+### Browser predefinito
+La shell registra in `HKCU` i ProgID `UmbrellaURL`/`UmbrellaHTML`, le associazioni HTTP/HTTPS/.htm/.html in `Software\Umbrella\Capabilities`, la voce in `Software\RegisteredApplications` e apre `ms-settings:defaultapps?registeredAppUser=Umbrella`. La verifica legge `UserChoice` per HTTP e HTTPS: la decisione finale resta di Windows.
 
-### Dati trasferibili
+### Aggiornamenti
+Controllo della release GitHub del fork con confronto di versione; l'aggiornamento della cartella portable resta manuale, coerente con la versione portable 0.4.11. Su Windows l'eseguibile non è firmato digitalmente.
 
-Per ogni profilo vengono mostrate le categorie disponibili:
+## Struttura del progetto
 
-- **Preferiti**: segnalibri e cartelle con URL HTTP/HTTPS.
-- **Cronologia**: URL visitati, titolo e data dell'ultima visita disponibile. Umbrella legge i database Chromium `History` e Gecko `places.sqlite` tramite una copia temporanea del database, senza modificare il profilo sorgente.
+| Percorso | Contenuto |
+| --- | --- |
+| `runtime/` | shell Node, motore, CDP, servizi, utilità pure |
+| `extension/` | manifest MV3, service worker, ruleset, pagine compilate |
+| `src/pages/` | viste React (nuova scheda, pannello) |
+| `src/components/` | componenti riusati dalla 0.4.11 (StartPage, VpnPanel, ColorPicker, LanguageSelect) |
+| `runtime/*.test.ts`, `src/*.test.ts` | 84 test (`node --test`) |
+| `runtime/tools/` | build della ruleset, download del motore, packaging |
 
-Gli URL già presenti vengono ignorati per evitare duplicati. L'importazione della cronologia aggiunge fino a 3.000 URL recenti per profilo e il database locale conserva fino a 5.000 voci.
+## Dati e persistenza
 
-**Non vengono importati password, carte di pagamento, cookie, sessioni di accesso, estensioni o schede aperte.** Questi dati sono legati alla cifratura del sistema operativo, al profilo o alle credenziali del browser e richiedono procedure di migrazione separate. Per risultati più affidabili, chiudi il vecchio browser prima dell'importazione: se un database è in uso o non può essere letto, Umbrella mostra un avviso e non modifica il file originale.
-
-Se il browser non viene rilevato (ad esempio perché usa una cartella profilo personalizzata), scegli **Cerca cartella** nella finestra di importazione: puoi indicare la cartella `User Data`, `Profiles` o quella del singolo profilo. Questo percorso manuale riconosce i formati Chromium e Gecko. Per browser con formati diversi, puoi importare i preferiti da un file HTML o JSON esportato. La scansione non carica né invia dati a Internet. Non è possibile garantire la rilevazione automatica di ogni fork, versione portable o profilo salvato in un percorso non standard.
-
-## Browser predefinito su Windows
-
-Quando la procedura viene avviata, Umbrella registra sotto l'account Windows corrente:
-
-- i ProgID `UmbrellaURL` e `UmbrellaHTML`;
-- le associazioni per `http`, `https`, `.htm` e `.html`;
-- la voce `Umbrella` in `HKCU\Software\RegisteredApplications`;
-- i comandi di apertura che puntano all'eseguibile Umbrella.
-
-Poi apre `ms-settings:defaultapps?registeredAppUser=Umbrella`, la pagina di Windows dedicata all'app registrata. Il comando viene eseguito dopo aver scritto la voce `Umbrella` in `HKCU\Software\RegisteredApplications`; su Windows la query `registeredAppUser` individua il nome del valore registrato in quell'hive. La verifica legge le associazioni `UserChoice` per HTTP e HTTPS e conferma Umbrella solo quando entrambi puntano al ProgID `UmbrellaURL`.
-
-**Windows mantiene la decisione finale nelle proprie impostazioni di sistema.** Umbrella non può né deve forzare silenziosamente il browser predefinito: nella pagina che si apre seleziona Umbrella e assegna i protocolli HTTP e HTTPS. Dopo la scelta, torna alla procedura e premi **Verifica browser predefinito**.
-
-Se hai già completato la configurazione iniziale, apri **Impostazioni → Browser predefinito** per riaprire la pagina di Windows e verificare la selezione.
-
-La gestione del protocollo apre i link HTTP/HTTPS in una scheda dedicata quando Umbrella è già in esecuzione. Se Windows apre un file `.htm` o `.html` esistente con Umbrella, viene caricato solo quel documento locale; la navigazione web non può aprire altri file locali.
-
-## Discord Activity
-
-Per mostrare sul profilo Discord che stai usando Umbrella, apri **Impostazioni → Discord Activity**. Nel [Discord Developer Portal](https://discord.com/developers/applications) crea un'applicazione, copia il suo **Application ID**, incollalo in Umbrella e attiva **Attività Discord**. Per l'icona, carica [`resources/umbrella-icon.png`](./resources/umbrella-icon.png) nella sezione **Rich Presence → Art Assets** della stessa applicazione e usa il nome/chiave `umbrella`. Nell'installer il file è incluso in `resources/umbrella-icon.png` accanto a `Umbrella.exe`. Discord Desktop deve essere in esecuzione; se si avvia dopo Umbrella, la connessione viene ritentata automaticamente.
-
-La presenza mostra solo che stai navigando con Umbrella. Non include URL, titoli delle pagine, cronologia o altri dati di navigazione. Puoi disattivarla in qualsiasi momento dalle impostazioni. Per una distribuzione pubblica, configura l'ID dell'applicazione Discord ufficiale del progetto.
-
-## VPN integrata (Windows)
-
-Umbrella include un pannello per gestire un tunnel WireGuard reale tramite il client ufficiale per Windows. Per usarlo senza pagare un abbonamento a Umbrella, importa un file `.conf` generato da un provider che offre un piano gratuito, ad esempio Proton VPN Free. Umbrella non gestisce una propria rete di server: disponibilità, Paesi e limiti dipendono dal provider.
-
-- Installa WireGuard per Windows e importa la configurazione `.conf` dalla sezione VPN della toolbar.
-- La connessione richiede l'autorizzazione amministratore di Windows e instrada il traffico secondo le route presenti nel profilo: normalmente è una VPN di sistema, non limitata alle schede di Umbrella.
-- L'interfaccia verifica il servizio WireGuard e l'handshake del peer prima di mostrare la connessione come attiva.
-- Il file `.conf` contiene una chiave privata e viene conservato localmente nei dati dell'app per poter riutilizzare il profilo. Rimuovi il profilo dal pannello per eliminare la copia locale. Non condividere il file.
-- Non è incluso un Kill Switch dedicato. Se il profilo non instrada IPv4 e IPv6, il pannello mostra un avviso: controlla la configurazione prima di navigare.
-
-Procedura dettagliata: [VPN_SETUP.md](VPN_SETUP.md).
-
-## Privacy per sito e sospensione schede
-
-L'icona a sinistra della barra degli indirizzi apre i controlli privacy per l'origine HTTP/HTTPS corrente. Da qui puoi vedere i domini delle richieste bloccate (conteggio temporaneo, locale), escludere il sito dall'ad blocker e impostare i permessi di fotocamera/microfono, posizione, notifiche, lettura appunti e MIDI su **Chiedi**, **Consenti** o **Blocca**. Le modifiche ai filtri possono richiedere il ricaricamento della pagina. In modalità privata questi controlli per sito non sono disponibili e le richieste di permesso vengono negate.
-
-Il pulsante a forma di scudo nella toolbar apre un riepilogo delle richieste pubblicitarie e dei tracker bloccati per il sito corrente e permette di attivare o disattivare la protezione solo per quel sito. Il conteggio è temporaneo e locale. La sua visibilità si regola in **Personalizzazione → Barra degli strumenti**.
-
-In **Impostazioni → Prestazioni** scegli dopo quanto tempo sospendere le schede inattive (mai, 5, 15, 30 o 60 minuti). L'impostazione predefinita è 30 minuti. Le schede attive, private, in caricamento o con audio non vengono sospese. La sospensione scarica la pagina dalla memoria e la ricarica quando la riapri: eventuali dati non salvati nei moduli possono andare persi.
-
-## Altre funzionalità presenti
-
-- Toolbar compatta e sidebar verticale comprimibile.
-- Schede Chromium reali tramite `WebContentsView`, favicon e menu schede nativo.
-- Nuova scheda con orologio, ricerca DuckDuckGo, accessi rapidi indipendenti dai preferiti e wallpaper personalizzabile.
-- !bang diretti per YouTube, Google, Wikipedia, Reddit, GitHub, Amazon, Bing e Maps; i bang non riconosciuti vengono inoltrati a DuckDuckGo.
-- Preferiti e cronologia locali.
-- Download manager con menu dei download recenti e stima del tempo rimanente.
-- Schede private apribili dal pulsante Incognito nella toolbar o dal menu contestuale delle schede; usano sessioni separate e non vengono salvate in cronologia/sessione.
-- I download privati sono visibili solo mentre è attiva una scheda privata e spariscono dall'elenco quando questa viene chiusa; il file scelto dall'utente resta sul disco.
-- Estensioni da cartelle già estratte Manifest V3, con i limiti delle API Electron.
-- Ad blocker Ghostery con filtri pubblicitari e anti-tracking.
-- Discord Rich Presence/Activity facoltativa, con logo Umbrella e Application ID configurabile.
-- Modalità performance attivabile dalla toolbar: mantiene schede, ricerca e accessi rapidi, riduce gli effetti decorativi e disattiva animazioni/transizioni. Il controllo per uscire resta visibile anche se nascosto nella personalizzazione.
-- Privacy per sito: permessi salvabili, eccezioni dell'ad blocker e conteggio locale delle richieste bloccate.
-- Sospensione automatica configurabile delle schede inattive per liberare memoria.
-- Tema chiaro/scuro/sistema.
-- Backup locale dei dati e persistenza separata dai file dell'applicazione.
+- `%LOCALAPPDATA%\Umbrella\profile` — profilo Chromium (cookie, cache, sessioni, estensioni).
+- `%LOCALAPPDATA%\Umbrella\data` — `browser-data.json` (preferiti, cronologia, impostazioni), wallpaper, profili VPN, backup.
+- `%LOCALAPPDATA%\Umbrella\engine` — motore scaricato con `npm run engine:install`.
+- `%LOCALAPPDATA%\Umbrella\runtime\ipc.json` — porta e token della sessione in corso (solo loopback).
 
 ## Note sulla sicurezza
 
-L'importazione browser viene eseguita nel processo principale Electron. Gli identificatori dei profili esposti all'interfaccia sono hash, non percorsi assoluti. Durante la lettura SQLite, Umbrella copia il database e gli eventuali file WAL/SHM in una cartella temporanea e interroga la copia. Il profilo sorgente non viene modificato.
-
-Le password non vengono lette né esportate. Le pagine web non ricevono privilegi Node.js. Il renderer usa `contextIsolation`, `nodeIntegration: false`, sandbox e IPC mediato dal preload.
-
-Per le estensioni, installa solo cartelle attendibili: le estensioni possono leggere o modificare i siti secondo i permessi dichiarati dal loro manifest.
-
-## Persistenza
-
-I dati browser sono conservati nella directory `userData/Umbrella`, distinta dai file dell'applicazione. Include preferiti, cronologia, impostazioni, wallpaper, percorsi estensioni e sessione. L'aggiornamento dell'app non deve sovrascrivere il profilo dell'utente.
-
-## Tasti rapidi
-
-- `Ctrl+L`: barra degli indirizzi
-- `Ctrl+T`: nuova scheda
-- `Ctrl+Shift+N`: nuova scheda privata
-- `Ctrl+W`: chiudi scheda
-- `Ctrl+Shift+T`: ripristina scheda
-- `Ctrl+R`: ricarica
-- `Ctrl+F`: trova nella pagina
-- `Ctrl+Tab`: scheda successiva
-- `Ctrl+Shift+Tab`: scheda precedente
-- Clic centrale sulla scheda: chiudi scheda
-- Tasto destro sulla scheda: menu contestuale
+La shell ascolta solo su `127.0.0.1`, richiede il token generato a ogni avvio e accetta come `Origin` unicamente l'ID fisso dell'estensione companion. Le pagine web non possono chiamare la RPC. I file di configurazione WireGuard sono scritti con permessi `0600`. L'importazione legge copie temporanee dei database e non tocca i profili originali. Vedi [SECURITY.md](SECURITY.md).
 
 ## Verifiche
 
-I test automatizzati includono la lettura di un profilo Chromium simulato e un profilo Firefox/Gecko simulato con SQLite temporaneo, oltre ai test esistenti per preferiti HTML e navigazione DuckDuckGo. Le prove su un'installazione reale Windows 10/11 restano necessarie per verificare i percorsi presenti sul PC, le autorizzazioni dei database browser e la selezione effettiva di HTTP/HTTPS nelle Impostazioni di Windows.
+- `npm run typecheck`: superato.
+- `npm test`: 84 test superati.
+- `npm run build`: pagine dell'estensione compilate.
+- `npm run adblock:build`: 15.000 regole generate da EasyList + EasyPrivacy.
+- `npm start -- --diagnose`: rilevamento del motore, del profilo e dell'estensione.
+
+Le prove che richiedono un PC Windows con ungoogled-chromium installato sono descritte in [BUILD_STATUS.md](BUILD_STATUS.md).

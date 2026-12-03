@@ -1,5 +1,5 @@
-import { isLanguageCode, SUPPORTED_LANGUAGES, type LanguageCode } from '../../electron/languages';
-import { translate } from '../i18n';
+import { isLanguageCode, SUPPORTED_LANGUAGES, type LanguageCode } from '../../runtime/languages.ts';
+import { translate } from '../i18n.ts';
 
 type Props = {
   id: string;

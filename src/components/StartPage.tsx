@@ -2,10 +2,10 @@ import { useEffect, useMemo, useState, type FormEvent, type MouseEvent } from 'r
 import {
   ArrowUpRight, BookmarkPlus, Pencil, Plus, Search, Trash2, X
 } from 'lucide-react';
-import type { StartPageShortcut } from '../../electron/storage';
-import type { StartPageClockPosition, StartPageSearchIcon } from '../../electron/storage';
-import type { LanguageCode } from '../../electron/languages';
-import { translate } from '../i18n';
+import type { StartPageShortcut } from '../../runtime/storage.ts';
+import type { StartPageClockPosition, StartPageSearchIcon } from '../../runtime/storage.ts';
+import type { LanguageCode } from '../../runtime/languages.ts';
+import { translate } from '../i18n.ts';
 
 type Props = {
   language: LanguageCode;

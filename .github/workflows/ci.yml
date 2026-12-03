@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   verify:
-    # The browser targets Windows only, and the import tests exercise Windows
+    # The browser targets Windows only and the import tests exercise Windows
     # profile paths, so the checks run on the same platform as the product.
     runs-on: windows-latest
     steps:

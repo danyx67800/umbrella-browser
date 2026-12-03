@@ -1,63 +1,51 @@
-# Stato build — snapshot storico UMBRELLA 0.4.0
+# Stato build — Umbrella 0.4.11 (ungoogled-chromium)
 
-> Questo documento descrive verifiche e limiti del sorgente 0.4.0; non è lo stato della versione corrente. La versione di riferimento del progetto è indicata in `package.json` e al momento è 0.4.6.
+Versione di riferimento: **0.4.11** (`package.json`, `extension/manifest.json`,
+`runtime/paths.ts`). Il progetto non usa più Electron.
 
-## Modifiche incluse
+## Cosa è stato verificato in questo ambiente (Windows 11, Node 24.19)
 
-- Onboarding riorganizzato in tre passaggi: trasferimento dati, browser predefinito e tema. I passaggi sono facoltativi.
-- Nuova finestra **Importa dati** con scansione locale dei profili browser, selezione del browser, selezione del profilo e scelta tra preferiti e cronologia.
-- Pulsante **Cerca cartella** per aggiungere manualmente un profilo Chromium/Gecko portable o collocato in un percorso personalizzato; il percorso viene scelto con il dialogo nativo e non viene passato dal renderer.
-- Rilevazione dei profili Chromium più diffusi (Chrome, Edge, Brave, Opera, Opera GX, Vivaldi e derivati compatibili), profili Gecko (Firefox e derivati supportati) e preferiti Windows/Internet Explorer.
-- Importazione locale di preferiti e cronologia: duplicati ignorati, limite di 3.000 URL recenti di cronologia per profilo e 5.000 voci conservate nel database Umbrella.
-- Importazione Firefox/Gecko da SQLite attraverso una copia temporanea del database e degli eventuali file WAL/SHM; il profilo sorgente non viene modificato.
-- Importazione manuale di file HTML/JSON come percorso alternativo per browser non rilevati o profili personalizzati (preferiti soltanto).
-- Registrazione Windows per le app predefinite tramite ProgID, URLAssociations, FileAssociations e `HKCU\Software\RegisteredApplications`.
-- Apertura diretta di `ms-settings:defaultapps?registeredAppUser=Umbrella`; verifica separata dello stato effettivo dei protocolli HTTP e HTTPS tramite `UserChoice`.
-- Gestione del deep link quando Umbrella è già in esecuzione e viene aperto da un URL esterno.
+| Comando | Esito |
+| --- | --- |
+| `npm run typecheck` | superato (runtime + pagine + tool) |
+| `npm test` | 84 test superati, 0 falliti |
+| `npm run build` | pagine `newtab` e `panel` compilate in `extension/pages` |
+| `npm run adblock:build` | 15.000 regole DNR da EasyList (2,0 MB) + EasyPrivacy (1,5 MB) |
+| `npm run engine:install` | ungoogled-chromium 158.0.8127.88 portable scaricato ed estratto |
+| `npm run verify:engine` | 12/12 controlli end-to-end superati |
 
-## Verifiche eseguite in questo ambiente
+`verify:engine` avvia la shell con `--headless` e una cartella dati temporanea,
+quindi non tocca il profilo dell'utente. Controlla, contro il motore reale:
 
-- `node --experimental-strip-types --test electron/bookmarks.test.ts electron/navigation.test.ts electron/browser-import.test.ts`: **9 test superati, 0 falliti**.
-- Controllo sintattico TypeScript/TSX con `typescript.transpileModule`: **18 file analizzati, 0 diagnostiche sintattiche**.
-- Type-check isolato di `electron/browser-import.ts` con TypeScript strict e tipi Node globali: superato.
-- Test aggiuntivi per profilo Gecko selezionato direttamente e profilo Chromium scelto da cartella personalizzata: superati.
-- I test di importazione usano profili Chromium e Gecko simulati e database temporanei; non leggono i dati personali reali dell'utente.
+1. individuazione di `chrome.exe` nel build ungoogled-chromium;
+2. shell in ascolto solo su `127.0.0.1`, con token di sessione;
+3. rifiuto (`401`) di una RPC con token errato;
+4. versione shell 0.4.11 e versione del motore (`Browser.getVersion`);
+5. caricamento dell'estensione companion con l'ID atteso
+   (`chrome-extension://ofgfjpdnapmjnabiecnnhiplgfljcljp/background.js`);
+6. rendering della nuova scheda (`Nuova scheda — Umbrella`);
+7. rendering del pannello e presenza dell'API `chrome.sidePanel`;
+8. apertura di una scheda via shell (`openTab`);
+9. navigazione tracciata dal controller (`https://example.com/`);
+10. sospensione di una scheda con `Page.setWebLifecycleState` (`frozen=true`);
+11. chiusura pulita del motore e della shell (`exit 0`).
 
-## Verifiche non completate
+## Verifiche che restano manuali
 
-- `npm ci` non è riuscito a completarsi perché il registry npm non era raggiungibile dall'ambiente di lavoro. Di conseguenza non è stato possibile eseguire il type-check completo del progetto, il build Vite/Electron o `electron-builder`.
-- Nessun test runtime è stato eseguito su Windows 10/11. In particolare, la presenza di Umbrella nella pagina App predefinite e la selezione finale di HTTP/HTTPS devono essere verificate su un PC Windows reale.
-- Nessun installer NSIS o pacchetto portable 0.4.0 è stato generato.
+- Caricamento in una finestra normale (non headless) e uso del pannello
+  laterale di Chromium sul PC di destinazione.
+- Importazione da profili browser reali (Chrome, Edge, Firefox, Brave, Opera,
+  Vivaldi): i test coprono profili simulati Chromium e Gecko.
+- VPN con WireGuard installato e un file `.conf` reale: la connessione richiede
+  l'autorizzazione amministrativa di Windows.
+- Selezione effettiva di Umbrella per HTTP/HTTPS nella pagina App predefinite e
+  verifica tramite `UserChoice`.
+- Estensioni di terze parti dal Chrome Web Store oltre a quella companion.
 
-## Comandi da eseguire su Windows
+## Note
 
-```bash
-npm install
-npm run typecheck
-npm test
-npm run dev
-npm run build
-npm run dist
-```
-
-Durante il test manuale, verificare: rilevazione dei browser installati e dei profili, importazione di preferiti e cronologia, importazione da file HTML/JSON, registrazione Umbrella nelle App predefinite, selezione di HTTP e HTTPS, riapertura di link esterni e persistenza dopo il riavvio.
-
-## Limiti dichiarati
-
-- La scansione automatica copre i browser e i percorsi profilo standard elencati nel README. Non può garantire il rilevamento di ogni browser, fork o profilo installato in una cartella personalizzata; in quel caso si può usare **Cerca cartella** per profili Chromium/Gecko.
-- La procedura diretta importa preferiti e cronologia. Password, carte di pagamento, cookie, sessioni, schede aperte ed estensioni non vengono trasferiti.
-- Per browser/profili non rilevati è disponibile l'importazione manuale HTML/JSON dei preferiti; la cronologia di tali browser non viene importata da quel percorso alternativo.
-- Windows conserva la scelta finale del browser predefinito: Umbrella registra i propri handler e apre la pagina corretta, ma l'utente deve confermare l'assegnazione dei protocolli.
-
-
-## Appendice — integrazione VPN per Umbrella 0.4.6
-
-Questa appendice documenta le modifiche successive allo snapshot storico sopra riportato.
-
-- Aggiunto il pannello VPN con layout scrollabile per evitare che la card di stato e il pulsante principale vengano tagliati. La finestra del popup VPN è stata ampliata; su display più bassi il contenuto scorre internamente.
-- Aggiunta la gestione reale di profili WireGuard su Windows: importazione `.conf`, validazione delle direttive, conservazione locale, installazione/rimozione del servizio di tunnel e rilevamento dell'handshake.
-- I dialoghi nativi e la richiesta UAC non devono chiudere automaticamente il popup VPN durante l'operazione.
-- I profili sono forniti dall'utente tramite provider esterni. Nessun server o servizio proprietario è incluso, quindi Umbrella non addebita nulla; restano applicabili i limiti del provider.
-- La connessione è di sistema e segue le route del file importato. Non è limitata a Umbrella e non include un Kill Switch dedicato.
-- Test unitari dedicati al parser e alle funzioni di stato: 8 superati. Controllo sintattico dei file TS/TSX modificati: superato.
-- La suite `npm test` ha eseguito 81 test: 80 superati; l’unico fallimento è il test Discord per il pacchetto `@xhayper/discord-rpc` assente dall’installazione parziale. Il type-check segnala che mancano i tipi `node` e `vite/client`. `npm ci` non ha raggiunto il registry npm (errore di rete EAI_AGAIN), quindi build Electron e type-check completo non sono stati completati. La prima verifica operativa deve essere eseguita su Windows 10/11 con WireGuard installato e un profilo `.conf` valido.
+- Il repository non include il motore: va installato con `npm run engine:install`
+  o indicato con `UMBRELLA_CHROMIUM`.
+- Il build scaricato è `ungoogled-chromium 158.0.8127.88-1.1` (x64, portable).
+- La cartella dati usata dai test è temporanea (`UMBRELLA_DATA_DIR`); i dati
+  reali restano in `%LOCALAPPDATA%\Umbrella`.

@@ -1,4 +1,4 @@
-import type { LanguageCode } from '../electron/languages';
+import type { LanguageCode } from '../runtime/languages.ts';
 
 const translations: Partial<Record<LanguageCode, Record<string, string>>> = {
   en: {
