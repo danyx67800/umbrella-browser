@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { promises as fs } from 'node:fs';
 
 const POWERSHELL_TIMEOUT_MS = 15_000;
 const MAX_OUTPUT_BYTES = 512 * 1024;
@@ -215,4 +216,27 @@ export async function unprotectWireGuardConfig(encrypted: Buffer, tunnelName: st
   const plaintext = Buffer.from(result, 'base64');
   if (plaintext.length < 1 || plaintext.length > 128 * 1024) throw new Error('La configurazione WireGuard decifrata non è valida.');
   return plaintext.toString('utf8');
+}
+
+export type WireGuardTunnelConfigProtector = {
+  protect(config: string, tunnelName: string): Promise<Buffer>;
+  unprotect(encrypted: Buffer, tunnelName: string): Promise<string>;
+};
+
+export const nativeWireGuardTunnelConfigProtector: WireGuardTunnelConfigProtector = {
+  protect: protectWireGuardConfig,
+  unprotect: unprotectWireGuardConfig
+};
+
+/** Write a native WireGuard .conf.dpapi file and verify its plaintext round-trip before saving it. */
+export async function writeWireGuardDpapiConfig(
+  targetPath: string,
+  config: string,
+  tunnelName: string,
+  protector: WireGuardTunnelConfigProtector = nativeWireGuardTunnelConfigProtector
+) {
+  const encrypted = await protector.protect(config, tunnelName);
+  const roundTrip = await protector.unprotect(encrypted, tunnelName);
+  if (roundTrip !== config) throw new Error('Verifica del file DPAPI WireGuard non riuscita.');
+  await fs.writeFile(targetPath, encrypted, { mode: 0o600, flag: 'wx' });
 }
