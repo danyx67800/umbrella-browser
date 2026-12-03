@@ -51,6 +51,24 @@ Il log viene mostrato e salvato in
 `%LOCALAPPDATA%\UmbrellaBuilder\build-AAAAMMGG-HHMMSS.log`; le impostazioni in
 `%LOCALAPPDATA%\UmbrellaBuilder\settings.json`.
 
+## Errore comune: "Sorgente non valido"
+
+Se hai selezionato `CM-Umbrella\src`, quella è la UI React di Umbrella, non
+Chromium. La verifica cerca `chrome/`, `build/` e `BUILD.gn`; il percorso
+giusto è la cartella `src` del checkout Chromium, di solito:
+
+```text
+...\ungoogled-chromium-windows\build\src
+```
+
+Non basta correggere il percorso: per compilare servono anche `depot_tools`
+(che fornisce `autoninja` e `gn`), Visual Studio con C++ e il sorgente già
+sincronizzato con `gclient`. Se la verifica dice "Non trovo autoninja ... né
+ninja.exe", `depot_tools` non è nel PATH: aggiungilo e riapri l'app.
+
+Questa app **non scarica** Chromium e non compila il progetto Umbrella: compila
+solo un albero Chromium già pronto.
+
 ## Controlli da riga di comando
 
 L'app può essere verificata senza aprire la finestra:

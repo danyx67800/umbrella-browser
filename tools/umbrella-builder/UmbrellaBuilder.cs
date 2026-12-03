@@ -230,6 +230,75 @@ namespace UmbrellaBuilder
             return full;
         }
 
+        public static bool LooksLikeUmbrellaUi(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            return File.Exists(Path.Combine(path, "pages", "panel.tsx")) &&
+                   File.Exists(Path.Combine(path, "bridge.ts"));
+        }
+
+        public static string FindDepotTools(string sourceDir)
+        {
+            List<string> candidates = new List<string>();
+            string fromEnvironment = Environment.GetEnvironmentVariable("DEPOT_TOOLS") ?? "";
+            if (fromEnvironment.Length > 0) candidates.Add(fromEnvironment);
+            candidates.Add(@"C:\depot_tools");
+            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            candidates.Add(Path.Combine(profile, "depot_tools"));
+            candidates.Add(Path.Combine(profile, "Desktop", "depot_tools"));
+            if (!string.IsNullOrEmpty(sourceDir))
+            {
+                candidates.Add(Path.Combine(sourceDir, "..", "..", "depot_tools"));
+                candidates.Add(Path.Combine(sourceDir, "..", "depot_tools"));
+                candidates.Add(Path.Combine(sourceDir, "..", "..", "..", "depot_tools"));
+            }
+            foreach (string candidate in candidates)
+            {
+                try
+                {
+                    string full = Path.GetFullPath(candidate);
+                    if (File.Exists(Path.Combine(full, "autoninja.bat"))) return full;
+                }
+                catch
+                {
+                    // Ignore malformed candidates.
+                }
+            }
+            return "";
+        }
+
+        public static string SuggestChromiumSource()
+        {
+            List<string> candidates = new List<string>();
+            candidates.Add(@"C:\chromium\src");
+            candidates.Add(@"C:\src");
+            candidates.Add(@"C:\ungoogled-chromium\build\src");
+            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            candidates.Add(Path.Combine(profile, "chromium", "src"));
+            candidates.Add(Path.Combine(profile, "Desktop", "chromium", "src"));
+            candidates.Add(Path.Combine(profile, "Desktop", "ungoogled-chromium-windows", "build", "src"));
+            foreach (string candidate in candidates)
+            {
+                if (IsChromiumSource(candidate)) return candidate;
+            }
+            try
+            {
+                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
+                foreach (string directory in Directory.GetDirectories(desktop))
+                {
+                    string direct = Path.Combine(directory, "src");
+                    if (IsChromiumSource(direct)) return direct;
+                    string nested = Path.Combine(directory, "build", "src");
+                    if (IsChromiumSource(nested)) return nested;
+                }
+            }
+            catch
+            {
+                // Desktop scanning is only a suggestion.
+            }
+            return "";
+        }
+
         public static string FindInPath(string fileName)
         {
             string path = Environment.GetEnvironmentVariable("PATH") ?? "";
@@ -325,6 +394,10 @@ namespace UmbrellaBuilder
             }
             plan.DepotTools = (settings.DepotTools ?? "").Trim();
             plan.SourceDir = NormalizeSource(settings.SourceDir);
+            if (plan.DepotTools.Length == 0)
+            {
+                plan.DepotTools = FindDepotTools(plan.SourceDir);
+            }
 
             if (string.IsNullOrEmpty(settings.SourceDir) || plan.SourceDir.Length == 0)
             {
@@ -332,7 +405,16 @@ namespace UmbrellaBuilder
             }
             else if (!IsChromiumSource(plan.SourceDir))
             {
-                plan.Errors.Add("Sorgente non valido: manca chrome/browser/resources/settings/privacy_page/privacy_page.html, BUILD.gn o build/. Seleziona la cartella src di Chromium.");
+                if (LooksLikeUmbrellaUi(plan.SourceDir))
+                {
+                    plan.Errors.Add("Questa è la cartella src dell'interfaccia Umbrella (React), non il sorgente Chromium. Seleziona la cartella src del checkout Chromium: deve contenere chrome/, build/ e BUILD.gn (di solito ...\\ungoogled-chromium-windows\\build\\src).");
+                }
+                else
+                {
+                    plan.Errors.Add("Sorgente non valido: manca chrome/browser/resources/settings/privacy_page/privacy_page.html, BUILD.gn o build/. Seleziona la cartella src di Chromium, non una cartella di progetto qualsiasi.");
+                }
+                string suggestion = SuggestChromiumSource();
+                if (suggestion.Length > 0) plan.Warnings.Add("Possibile checkout Chromium trovato in: " + suggestion);
             }
 
             string outDir = string.IsNullOrEmpty(settings.OutDir) ? @"out\Default" : settings.OutDir.Trim();
@@ -580,7 +662,7 @@ namespace UmbrellaBuilder
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 88F));
 
             sourceBox = NewTextBox();
-            AddField(fields, 0, "Sorgente Chromium (src)", sourceBox, "Sfoglia", BrowseSource);
+            AddField(fields, 0, "Sorgente Chromium (src con chrome/)", sourceBox, "Sfoglia", BrowseSource);
             depotBox = NewTextBox();
             AddField(fields, 1, "depot_tools (opzionale)", depotBox, "Sfoglia", BrowseDepot);
             patchBox = NewTextBox();
@@ -868,6 +950,8 @@ namespace UmbrellaBuilder
             {
                 statusLabel.Text = "Configurazione incompleta: " + plan.Errors.Count + " errore/i.";
                 statusLabel.ForeColor = Color.FromArgb(150, 30, 30);
+                MessageBox.Show(this, string.Join(Environment.NewLine, plan.Errors.ToArray()),
+                    "Verifica non riuscita", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
             openButton.Enabled = File.Exists(Path.Combine(plan.OutDir, "chrome.exe"));
         }
@@ -908,6 +992,8 @@ namespace UmbrellaBuilder
                 ReportPlan(plan);
                 statusLabel.Text = "Correggi gli errori prima di avviare la build.";
                 statusLabel.ForeColor = Color.FromArgb(150, 30, 30);
+                MessageBox.Show(this, string.Join(Environment.NewLine, plan.Errors.ToArray()),
+                    "Build non avviata", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
