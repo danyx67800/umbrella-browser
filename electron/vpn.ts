@@ -217,6 +217,8 @@ export class WireGuardVpnManager {
   private readonly platform: string;
   private readonly environment: NodeJS.ProcessEnv;
   private readonly profileProtector: VpnProfileProtector | null;
+  private readonly serviceStateReader: (() => Promise<boolean | null> | boolean | null) | null;
+  private connectionAttemptInProgress = false;
   private cachedExternalIp: string | null = null;
   private lastIpCheck = 0;
   private lastError: string | null = null;
@@ -227,7 +229,8 @@ export class WireGuardVpnManager {
     root: string,
     platform = process.platform,
     environment: NodeJS.ProcessEnv = process.env,
-    profileProtector: VpnProfileProtector | null = null
+    profileProtector: VpnProfileProtector | null = null,
+    serviceStateReader: (() => Promise<boolean | null> | boolean | null) | null = null
   ) {
     this.root = join(root, 'vpn');
     this.profilesDirectory = join(this.root, 'profiles');
@@ -236,6 +239,7 @@ export class WireGuardVpnManager {
     this.platform = platform;
     this.environment = environment;
     this.profileProtector = profileProtector;
+    this.serviceStateReader = serviceStateReader;
   }
 
   private async ensureDirectories() {
@@ -395,12 +399,38 @@ export class WireGuardVpnManager {
     return (await this.activeMetadata()).id;
   }
 
-  private async serviceRunning() {
+  private async serviceState(): Promise<boolean | null> {
     if (this.platform !== 'win32') return false;
+    if (this.serviceStateReader) return await this.serviceStateReader();
     try {
       const { stdout } = await execFileAsync('sc.exe', ['query', SERVICE_NAME], { windowsHide: true, timeout: 5000 });
       return parseWireGuardServiceRunning(stdout);
-    } catch { return false; }
+    } catch (error) {
+      const commandError = error as NodeJS.ErrnoException & { stderr?: string; stdout?: string };
+      const detail = `${commandError.message ?? ''} ${commandError.stderr ?? ''} ${commandError.stdout ?? ''}`;
+      // ERROR_SERVICE_DOES_NOT_EXIST (1060) is a definitive "not installed".
+      if (commandError.code === 1060 || /\\b1060\\b|does not exist as an installed service|non esiste come servizio installato/i.test(detail)) {
+        return false;
+      }
+      // A timeout, missing system executable or other query failure is unknown,
+      // not proof that the tunnel is stopped. Never delete its working config.
+      return null;
+    }
+  }
+
+  private async serviceRunning() {
+    return (await this.serviceState()) === true;
+  }
+
+  private async cleanupInactiveTunnelFiles() {
+    if (this.connectionAttemptInProgress) return;
+    const removals = await Promise.allSettled([
+      fs.rm(this.activeMetadataPath, { force: true }),
+      fs.rm(join(this.activeDirectory, `${TUNNEL_NAME}.conf`), { force: true })
+    ]);
+    if (removals.some((result) => result.status === 'rejected')) {
+      this.profileStorageWarning = 'Il servizio WireGuard risulta fermo, ma non è stato possibile eliminare tutti i file temporanei della VPN. Chiudi Umbrella e controlla la cartella dati dell’app.';
+    }
   }
 
   private async tunnelAdapterUp() {
@@ -526,16 +556,37 @@ export class WireGuardVpnManager {
       return { supported, installed: false, state: 'unsupported', connected: false, handshakeVerified: false, connectionStalled: false, profiles: [], activeProfileId: null, externalIp: null, warning: null, error: 'VPN integrata disponibile solo nella versione Windows di Umbrella.' };
     }
     const profiles = await this.listProfilesInternal();
+    const serviceState = await this.serviceState();
+    if (serviceState === false && !this.connectionAttemptInProgress) {
+      await this.cleanupInactiveTunnelFiles();
+    }
     const wireGuardExe = await this.findWireGuard();
     const activeProfileId = await this.activeProfileId();
     if (!wireGuardExe) {
       this.clearPublicIpCache();
       return { supported, installed: false, state: 'needs-wireguard', connected: false, handshakeVerified: false, connectionStalled: false, profiles: profiles.map(({ configPath: _path, encrypted: _encrypted, ...profile }) => profile), activeProfileId, externalIp: null, warning: this.profileStorageWarning, error: this.lastError };
     }
-    const running = await this.serviceRunning();
-    if (!running) {
+    if (serviceState === false) {
       this.clearPublicIpCache();
       return { supported, installed: true, state: profiles.length ? 'disconnected' : 'needs-profile', connected: false, handshakeVerified: false, connectionStalled: false, profiles: profiles.map(({ configPath: _path, encrypted: _encrypted, ...profile }) => profile), activeProfileId, externalIp: null, warning: this.profileStorageWarning, error: this.lastError };
+    }
+    if (serviceState === null) {
+      const adapterUp = await this.tunnelAdapterUp();
+      const metadata = await this.activeMetadata();
+      const connectionStalled = !adapterUp && metadata.startedAt > 0 && Date.now() - metadata.startedAt >= 45_000;
+      const warnings = [this.profileStorageWarning, 'Impossibile verificare lo stato del servizio WireGuard. I file temporanei sono stati conservati per sicurezza.'].filter(Boolean);
+      return {
+        supported, installed: true,
+        state: adapterUp ? 'connected' : 'connecting',
+        connected: adapterUp,
+        handshakeVerified: false,
+        connectionStalled,
+        profiles: profiles.map(({ configPath: _path, encrypted: _encrypted, ...profile }) => profile),
+        activeProfileId,
+        externalIp: null,
+        warning: warnings.join(' '),
+        error: this.lastError
+      };
     }
 
     let handshake = 0;
@@ -590,48 +641,61 @@ export class WireGuardVpnManager {
     if (!executable) return { ok: false, message: 'WireGuard non è installato. Installa il client ufficiale e riprova.' };
     const profile = (await this.listProfilesInternal()).find((item) => item.id === profileId);
     if (!profile) return { ok: false, message: 'Il profilo selezionato non esiste più. Importalo nuovamente.' };
-    if (await this.serviceRunning()) {
+    const serviceState = await this.serviceState();
+    if (serviceState !== false) {
       const currentId = await this.activeProfileId();
-      return currentId === profileId
-        ? { ok: true, message: 'Il tunnel è già avviato.' }
-        : { ok: false, message: 'Disconnetti il profilo attivo prima di cambiare server.' };
+      if (serviceState === true) {
+        return currentId === profileId
+          ? { ok: true, message: 'Il tunnel è già avviato.' }
+          : { ok: false, message: 'Disconnetti il profilo attivo prima di cambiare server.' };
+      }
+      return { ok: false, message: 'Non riesco a verificare lo stato del servizio WireGuard. Non avvio un secondo tunnel per evitare conflitti.' };
     }
 
-    await this.ensureDirectories();
-    this.clearPublicIpCache();
+    this.connectionAttemptInProgress = true;
     const activeConfigPath = join(this.activeDirectory, `${TUNNEL_NAME}.conf`);
-    const rawConfig = await this.readStoredProfileConfig(profile);
-    // WireGuard's tunnel service consumes a plaintext .conf. This working copy
-    // lives only in Umbrella's per-user data directory and is removed on disconnect.
-    await fs.writeFile(activeConfigPath, rawConfig, { encoding: 'utf8', mode: 0o600 });
     try {
-      await this.runElevated(executable, ['/installtunnelservice', activeConfigPath]);
-      await fs.writeFile(this.activeMetadataPath, JSON.stringify({ id: profileId, startedAt: Date.now() }), { encoding: 'utf8', mode: 0o600 });
-      for (let attempt = 0; attempt < 8 && !(await this.serviceRunning()); attempt += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 400));
+      await this.ensureDirectories();
+      this.clearPublicIpCache();
+      const rawConfig = await this.readStoredProfileConfig(profile);
+      // WireGuard's tunnel service consumes a plaintext .conf. This working copy
+      // lives only in Umbrella's per-user data directory and is removed on disconnect.
+      await fs.writeFile(activeConfigPath, rawConfig, { encoding: 'utf8', mode: 0o600 });
+      try {
+        await this.runElevated(executable, ['/installtunnelservice', activeConfigPath]);
+        await fs.writeFile(this.activeMetadataPath, JSON.stringify({ id: profileId, startedAt: Date.now() }), { encoding: 'utf8', mode: 0o600 });
+        for (let attempt = 0; attempt < 8 && (await this.serviceState()) !== true; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+        }
+        const state = await this.getStatus();
+        if (state.state === 'connected') {
+          this.lastError = null;
+          return {
+            ok: true,
+            message: state.handshakeVerified
+              ? 'Connessione WireGuard attiva e handshake verificato.'
+              : 'Interfaccia WireGuard attiva. L’handshake non è verificabile al momento: controlla l’IP pubblico e le route del profilo.'
+          };
+        }
+        if (state.state === 'connecting') {
+          return { ok: true, message: 'Il tunnel è stato avviato. Attendo la risposta del server WireGuard.' };
+        }
+        this.lastError = state.error ?? 'Il servizio WireGuard non risulta attivo.';
+        return { ok: false, message: this.lastError };
+      } catch (error) {
+        const afterFailure = await this.serviceState();
+        if (afterFailure === false) {
+          await fs.rm(activeConfigPath, { force: true }).catch(() => undefined);
+          await fs.rm(this.activeMetadataPath, { force: true }).catch(() => undefined);
+        }
+        const detail = error instanceof Error ? error.message : 'Errore sconosciuto.';
+        this.lastError = /cancel|canceled|annull|operation was canceled/i.test(detail)
+          ? 'Richiesta amministratore annullata. Per attivare il tunnel è necessario autorizzare WireGuard.'
+          : `WireGuard non è riuscito ad avviare il tunnel: ${detail.slice(0, 220)}`;
+        return { ok: false, message: this.lastError };
       }
-      const state = await this.getStatus();
-      if (state.state === 'connected') {
-        this.lastError = null;
-        return {
-          ok: true,
-          message: state.handshakeVerified
-            ? 'Connessione WireGuard attiva e handshake verificato.'
-            : 'Interfaccia WireGuard attiva. L’handshake non è verificabile al momento: controlla l’IP pubblico e le route del profilo.'
-        };
-      }
-      if (state.state === 'connecting') {
-        return { ok: true, message: 'Il tunnel è stato avviato. Attendo la risposta del server WireGuard.' };
-      }
-      this.lastError = state.error ?? 'Il servizio WireGuard non risulta attivo.';
-      return { ok: false, message: this.lastError };
-    } catch (error) {
-      await fs.rm(activeConfigPath, { force: true }).catch(() => undefined);
-      const detail = error instanceof Error ? error.message : 'Errore sconosciuto.';
-      this.lastError = /cancel|canceled|annull|operation was canceled/i.test(detail)
-        ? 'Richiesta amministratore annullata. Per attivare il tunnel è necessario autorizzare WireGuard.'
-        : `WireGuard non è riuscito ad avviare il tunnel: ${detail.slice(0, 220)}`;
-      return { ok: false, message: this.lastError };
+    } finally {
+      this.connectionAttemptInProgress = false;
     }
   }
 
@@ -640,16 +704,22 @@ export class WireGuardVpnManager {
     if (this.platform !== 'win32') return { ok: false, message: 'La gestione integrata è disponibile solo su Windows.' };
     const executable = await this.findWireGuard();
     if (!executable) return { ok: false, message: 'Non trovo wireguard.exe. Verifica l’installazione di WireGuard.' };
-    if (!(await this.serviceRunning())) {
-      await fs.rm(this.activeMetadataPath, { force: true });
-      await fs.rm(join(this.activeDirectory, `${TUNNEL_NAME}.conf`), { force: true });
+    const serviceState = await this.serviceState();
+    if (serviceState === false) {
+      await this.cleanupInactiveTunnelFiles();
       this.clearPublicIpCache();
       return { ok: true, message: 'Il tunnel è già disconnesso.' };
     }
     try {
       await this.runElevated(executable, ['/uninstalltunnelservice', TUNNEL_NAME]);
-      await fs.rm(this.activeMetadataPath, { force: true });
-      await fs.rm(join(this.activeDirectory, `${TUNNEL_NAME}.conf`), { force: true });
+      const stateAfterRemoval = await this.serviceState();
+      if (stateAfterRemoval !== false) {
+        return {
+          ok: false,
+          message: 'WireGuard ha ricevuto la richiesta di disconnessione, ma Windows non conferma che il servizio sia fermo. Il file temporaneo è stato conservato per sicurezza: controlla il servizio WireGuard e riprova.'
+        };
+      }
+      await this.cleanupInactiveTunnelFiles();
       this.clearPublicIpCache();
       return { ok: true, message: 'VPN disconnessa.' };
     } catch (error) {
@@ -660,8 +730,8 @@ export class WireGuardVpnManager {
   }
 
   async removeProfile(profileId: string): Promise<{ ok: boolean; message: string }> {
-    if ((await this.activeProfileId()) === profileId && await this.serviceRunning()) {
-      return { ok: false, message: 'Disconnetti il profilo prima di rimuoverlo.' };
+    if ((await this.activeProfileId()) === profileId && (await this.serviceState()) !== false) {
+      return { ok: false, message: 'Non è possibile verificare che il tunnel sia fermo. Disconnetti WireGuard e riprova prima di rimuovere il profilo.' };
     }
     if (!/^[a-f0-9-]{36}$/i.test(profileId)) return { ok: false, message: 'Profilo non valido.' };
     await fs.rm(join(this.profilesDirectory, `${profileId}.conf`), { force: true });
