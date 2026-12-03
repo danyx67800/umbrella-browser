@@ -127,7 +127,7 @@ export class CdpConnection {
 }
 
 /** `GET /json/version` on the DevTools endpoint, with a bounded retry loop. */
-export async function waitForDevTools(port: number, timeoutMs = 30_000): Promise<{ webSocketDebuggerUrl: string; browser: string }> {
+export async function waitForDevTools(port: number, timeoutMs = 30_000, expectedWebSocketPath?: string): Promise<{ webSocketDebuggerUrl: string; browser: string }> {
   const deadline = Date.now() + timeoutMs;
   let lastError: unknown = null;
   while (Date.now() < deadline) {
@@ -136,7 +136,13 @@ export async function waitForDevTools(port: number, timeoutMs = 30_000): Promise
       if (response.ok) {
         const payload = await response.json() as { webSocketDebuggerUrl?: string; Browser?: string };
         if (payload.webSocketDebuggerUrl) {
-          return { webSocketDebuggerUrl: payload.webSocketDebuggerUrl, browser: payload.Browser ?? 'Chromium' };
+          // A port file left by an earlier run can point at a port that now
+          // belongs to another process; the WebSocket path is the identity.
+          if (expectedWebSocketPath && !payload.webSocketDebuggerUrl.endsWith(expectedWebSocketPath)) {
+            lastError = new Error('DevTools endpoint belongs to another browser instance');
+          } else {
+            return { webSocketDebuggerUrl: payload.webSocketDebuggerUrl, browser: payload.Browser ?? 'Chromium' };
+          }
         }
       }
       lastError = new Error(`DevTools endpoint answered ${response.status}`);

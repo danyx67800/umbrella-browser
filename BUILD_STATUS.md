@@ -24,24 +24,38 @@ quindi non tocca il profilo dell'utente. Controlla, contro il motore reale:
 5. rifiuto (`401`) di una RPC con token errato;
 6. `/ui/config.json` leggibile in same-origin e negato (`403`) a un'altra origine;
 7. versione shell 0.4.11 e versione del motore (`Browser.getVersion`);
-8. nuova scheda di Chromium servita da Umbrella (`/ui/newtab.html`);
+8. porta DevTools stantia ignorata: il profilo di prova contiene un
+   `DevToolsActivePort` con una porta morta e l'avvio usa comunque la nuova;
 9. nessuna estensione Umbrella tra i target del browser;
 10. reindirizzamento di una nuova scheda `chrome://newtab` alla pagina Umbrella;
 11. rendering della nuova scheda (`Nuova scheda — Umbrella`);
 12. apertura del pannello via RPC (`/ui/panel.html#settings`);
 13. rendering del pannello con i dati della shell (`Preferiti`, `Cronologia`, …);
 14. apertura di una scheda via shell (`openTab`);
-15. navigazione tracciata dal controller (`https://example.com/`);
-16. blocco di una richiesta pubblicitaria nel processo del browser
+15. blocco di una richiesta pubblicitaria nel processo del browser
     (`pagead2.googlesyndication.com`, 1 bloccata su 1);
-17. permesso per sito impostato da Chromium (`geolocation=deny` su `https://example.com`);
-18. sospensione di una scheda con `Page.setWebLifecycleState` (`frozen=true`);
-19. chiusura pulita del motore e della shell (`exit 0`).
+16. permesso per sito impostato da Chromium (`geolocation=deny` su `https://example.com`);
+17. sospensione di una scheda con `Page.setWebLifecycleState` (`frozen=true`);
+18. chiusura pulita del motore e della shell (`exit 0`).
+
+## Avvio e diagnosi
+
+- `DevToolsActivePort` lasciato dalla sessione precedente viene cancellato
+  prima di ogni avvio: era la causa dell'errore `fetch failed` sulla porta
+  vecchia.
+- Se la shell non riesce a collegarsi, chiude il processo Chromium appena
+  avviato (niente browser orfano che blocca il profilo).
+- L'output di Chromium viene aggiunto a
+  `%LOCALAPPDATA%\Umbrella\runtime\engine.log`; le ultime righe compaiono
+  nell'errore della shell.
+- Le schede ripristinate che puntano ancora alle vecchie pagine
+  `chrome-extension://…` vengono portate sulle pagine `ui/` servite da Umbrella.
 
 ## Verifiche che restano manuali
 
-- Caricamento in una finestra normale (non headless) e aspetto della nuova
-  scheda e del pannello sul PC di destinazione.
+- Aspetto della nuova scheda e del pannello in una finestra normale sul PC di
+  destinazione (la shell e il rendering sono stati provati anche in modalità
+  finestra con un profilo temporaneo).
 - Comportamento del blocco annunci su pagine reali e molto pesanti: la latenza
   dell'intercettazione non è stata misurata.
 - Importazione da profili browser reali (Chrome, Edge, Firefox, Brave, Opera,

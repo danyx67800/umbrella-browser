@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CdpConnection } from '../cdp.ts';
@@ -62,6 +62,10 @@ async function main() {
   record('filtri compilati', filtersReady, filtersReady ? adBlockEnginePath() : 'esegui `npm run adblock:build`');
 
   const dataDirectory = mkdtempSync(join(tmpdir(), 'umbrella-verify-'));
+  // Regression: Chromium leaves DevToolsActivePort behind. The shell must not
+  // trust it on the next launch (a dead port looked like a browser crash).
+  mkdirSync(join(dataDirectory, 'profile'), { recursive: true });
+  writeFileSync(join(dataDirectory, 'profile', 'DevToolsActivePort'), '1\n/devtools/browser/stale\n', 'utf8');
   const child = spawn(process.execPath, [join(installationRoot(), 'runtime', 'cli.ts'), '--headless'], {
     env: { ...process.env, UMBRELLA_DATA_DIR: dataDirectory, UMBRELLA_CHROMIUM: engine },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -120,18 +124,8 @@ async function main() {
   })();
   record('versione shell 0.4.11', ready.version === '0.4.11', ready.version);
   record('motore avviato dal controller', Boolean(ready.engineVersion), ready.engineVersion ?? 'sconosciuta');
-
-  const newTab = await (async () => {
-    const deadline = Date.now() + 20_000;
-    while (Date.now() < deadline) {
-      const current = await rpc<RpcState>('getState');
-      const tab = current.tabs.find((item) => item.url.startsWith(`${uiOrigin}/ui/newtab.html`));
-      if (tab) return tab;
-      await sleep(300);
-    }
-    return null;
-  })();
-  record('nuova scheda del browser servita da Umbrella (senza estensione)', Boolean(newTab), newTab?.url ?? 'nessuna scheda UI');
+  const activePort = readDevToolsActivePort(join(dataDirectory, 'profile', 'DevToolsActivePort'))?.port ?? 0;
+  record('porta DevTools stantia ignorata', activePort > 1, `nuova porta ${activePort || 'assente'}`);
 
   const devtools = await waitFor('DevToolsActivePort', () => readDevToolsActivePort(join(dataDirectory, 'profile', 'DevToolsActivePort')), 60_000);
   const cdp = await CdpConnection.connect(`ws://127.0.0.1:${devtools.port}${devtools.webSocketPath}`, { connectTimeoutMs: 20_000 });

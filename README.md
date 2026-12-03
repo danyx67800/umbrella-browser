@@ -130,6 +130,7 @@ Controllo della release GitHub del fork con confronto di versione; l'aggiornamen
 - `%LOCALAPPDATA%\Umbrella\data` — `browser-data.json` (preferiti, cronologia, impostazioni), wallpaper, profili VPN, backup.
 - `%LOCALAPPDATA%\Umbrella\engine` — motore scaricato con `npm run engine:install`.
 - `%LOCALAPPDATA%\Umbrella\runtime\ipc.json` — porta e token della sessione in corso (solo loopback).
+- `%LOCALAPPDATA%\Umbrella\runtime\engine.log` — output di Chromium, utile se l'avvio non riesce.
 
 ## Note sulla sicurezza
 

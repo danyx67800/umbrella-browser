@@ -1,7 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { CdpConnection, waitForDevTools } from './cdp.ts';
+import { runtimeDirectory } from './paths.ts';
 import { pruneCompletedDownloads } from './download-retention.ts';
 import { buildEngineArguments, readDevToolsActivePort, readEngineVersion, type EngineInfo } from './engine.ts';
 
@@ -80,6 +81,8 @@ export type LaunchRequest = {
   newTabUrl?: string;
   /** Loopback origin of the shell's UI, never filtered. */
   ownOrigin?: string;
+  /** Old extension origins from the previous build, rewritten to the UI. */
+  legacyOrigins?: string[];
   adBlock?: AdBlockHooks;
   /** Only a Windows-associated .htm/.html file may open from disk. */
   localHtmlUrl?: string | null;
@@ -109,6 +112,7 @@ export class BrowserController {
   private downloadsDirectory: string;
   private readonly newTabUrl: string;
   private readonly ownOrigin: string;
+  private readonly legacyOrigins: string[];
   private readonly adBlockHook?: AdBlockHooks['shouldBlock'];
   private adBlockEnabled: boolean;
   private blockedSinceStart = 0;
@@ -128,6 +132,7 @@ export class BrowserController {
     downloadsDirectory: string;
     newTabUrl?: string;
     ownOrigin?: string;
+    legacyOrigins?: string[];
     adBlock?: AdBlockHooks;
     onTabClosed?: (tab: TabSummary) => void;
   }) {
@@ -139,6 +144,7 @@ export class BrowserController {
     this.downloadsDirectory = options.downloadsDirectory;
     this.newTabUrl = options.newTabUrl ?? '';
     this.ownOrigin = (options.ownOrigin ?? '').replace(/\/$/, '');
+    this.legacyOrigins = options.legacyOrigins ?? [];
     this.adBlockHook = options.adBlock?.shouldBlock;
     this.adBlockEnabled = options.adBlock?.enabled ?? false;
     this.onTabClosed = options.onTabClosed;
@@ -154,6 +160,17 @@ export class BrowserController {
   static async launch(request: LaunchRequest): Promise<BrowserController> {
     mkdirSync(request.profileDirectory, { recursive: true });
     mkdirSync(request.downloadsDirectory, { recursive: true });
+
+    // Chromium leaves this file behind when it closes. Reading it before the
+    // new process rewrites it pointed the shell at a dead port, which looked
+    // like a browser crash and left the UI offline.
+    const portFile = join(request.profileDirectory, 'DevToolsActivePort');
+    rmSync(portFile, { force: true });
+
+    const logPath = join(runtimeDirectory(), 'engine.log');
+    mkdirSync(dirname(logPath), { recursive: true });
+    appendFileSync(logPath, `\n[${new Date().toISOString()}] ${request.engine.binaryPath}\n`, 'utf8');
+    const logFd = openSync(logPath, 'a');
 
     const args = buildEngineArguments({
       binaryPath: request.engine.binaryPath,
@@ -172,39 +189,55 @@ export class BrowserController {
     });
 
     const child = spawn(request.engine.binaryPath, args, {
-      stdio: 'ignore',
+      stdio: ['ignore', logFd, logFd],
       windowsHide: false,
       detached: false
     });
+    closeSync(logFd);
 
     const exits = new Promise<void>((resolve) => {
       child.once('exit', () => resolve());
       child.once('error', () => resolve());
     });
 
-    const portFile = join(request.profileDirectory, 'DevToolsActivePort');
-    const port = await waitForDevToolsPort(portFile, child, exits);
-    const devtools = await waitForDevTools(port);
-    const connection = await CdpConnection.connect(devtools.webSocketDebuggerUrl);
-    const version = await connection.send<{ product: string }>('Browser.getVersion').catch(() => ({ product: devtools.browser }));
-    const browserVersion = /(\d+\.\d+\.\d+\.\d+)/.exec(version.product ?? '')?.[1] ?? devtools.browser;
+    try {
+      const port = await waitForDevToolsPort(portFile, child, exits);
+      const expectedPath = readDevToolsActivePort(portFile)?.webSocketPath;
+      const devtools = await waitForDevTools(port, 30_000, expectedPath);
+      const connection = await CdpConnection.connect(devtools.webSocketDebuggerUrl);
+      const version = await connection.send<{ product: string }>('Browser.getVersion').catch(() => ({ product: devtools.browser }));
+      const browserVersion = /(\d+\.\d+\.\d+\.\d+)/.exec(version.product ?? '')?.[1] ?? devtools.browser;
 
-    const controller = new BrowserController({
-      engine: { ...request.engine, version: browserVersion },
-      port,
-      browserVersion,
-      connection,
-      child,
-      exits,
-      downloadsDirectory: request.downloadsDirectory,
-      newTabUrl: request.newTabUrl,
-      ownOrigin: request.ownOrigin,
-      adBlock: request.adBlock,
-      onTabClosed: request.onTabClosed
-    });
+      const controller = new BrowserController({
+        engine: { ...request.engine, version: browserVersion },
+        port,
+        browserVersion,
+        connection,
+        child,
+        exits,
+        downloadsDirectory: request.downloadsDirectory,
+        newTabUrl: request.newTabUrl,
+        ownOrigin: request.ownOrigin,
+        legacyOrigins: request.legacyOrigins,
+        adBlock: request.adBlock,
+        onTabClosed: request.onTabClosed
+      });
 
-    await controller.prepare(request.downloadsDirectory);
-    return controller;
+      await controller.prepare(request.downloadsDirectory);
+      return controller;
+    } catch (error) {
+      // Never leave a half-started browser holding the profile: the next run
+      // would be locked out until the user closed it by hand.
+      try { child.kill(); } catch { /* already gone */ }
+      await new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) return resolve();
+        const timer = setTimeout(resolve, 3000);
+        child.once('exit', () => { clearTimeout(timer); resolve(); });
+      });
+      const tail = engineLogTail(logPath);
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`${message}${tail ? `\nUltime righe di Chromium (${logPath}):\n${tail}` : ''}`);
+    }
   }
 
   private async prepare(downloadsDirectory: string) {
@@ -435,10 +468,19 @@ export class BrowserController {
   private maybeRewriteNewTab(session: TabSession) {
     const url = session.info.url;
     if (!this.newTabUrl || !session.sessionId) return;
-    if (url !== 'chrome://newtab/' && url !== 'chrome://newtab') return;
+    const nativeNewTab = url === 'chrome://newtab/' || url === 'chrome://newtab';
+    const legacyOrigin = this.legacyOrigins.find((origin) => url.startsWith(`${origin}/`));
+    if (!nativeNewTab && !legacyOrigin) return;
     if (this.rewriteInFlight.has(session.targetId)) return;
+    // The 0.4.11 build kept its pages in an extension. Restored tabs and the
+    // old new tab must land on the pages Umbrella serves now.
+    let target = this.newTabUrl;
+    if (legacyOrigin && url.includes('/pages/panel.html')) {
+      const hash = url.includes('#') ? url.slice(url.indexOf('#')) : '';
+      target = `${this.ownOrigin}/ui/panel.html${hash}`;
+    }
     this.rewriteInFlight.add(session.targetId);
-    void this.connection.send('Page.navigate', { url: this.newTabUrl }, session.sessionId)
+    void this.connection.send('Page.navigate', { url: target }, session.sessionId)
       .catch(() => ({}))
       .finally(() => {
         const timer = setTimeout(() => this.rewriteInFlight.delete(session.targetId), 4000);
@@ -776,12 +818,20 @@ function hostnameOf(url: string) {
   }
 }
 
+function engineLogTail(path: string, lines = 15) {
+  try {
+    return readFileSync(path, 'utf8').trimEnd().split(/\r?\n/).slice(-lines).join('\n');
+  } catch {
+    return '';
+  }
+}
+
 async function waitForDevToolsPort(portFile: string, child: ChildProcess, exits: Promise<void>, timeoutMs = 45_000): Promise<number> {
   const deadline = Date.now() + timeoutMs;
   let exited = false;
   void exits.then(() => { exited = true; });
   while (Date.now() < deadline) {
-    if (exited) throw new Error('Il browser si è chiuso prima di esporre la porta di debug. Controlla il percorso del motore ungoogled-chromium.');
+    if (exited) throw new Error('Il browser si è chiuso prima di esporre la porta di debug. Se Umbrella è già aperto, chiudi la sua finestra e riprova; altrimenti controlla il percorso del motore ungoogled-chromium.');
     const parsed = existsSync(portFile) ? readDevToolsActivePort(portFile) : null;
     if (parsed) return parsed.port;
     await new Promise((resolve) => setTimeout(resolve, 150));

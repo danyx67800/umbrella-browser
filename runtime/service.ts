@@ -15,7 +15,7 @@ import { applyDefaultBrowserRegistration, checkDefaultBrowser } from './default-
 import { openWithSystem, pickPath } from './dialogs.ts';
 import { DiscordPresenceController } from './discord-presence.ts';
 import type { EngineInfo } from './engine.ts';
-import { adBlockEnginePath, APP_VERSION, downloadsDirectory, extensionsDirectory, installationRoot, profileDirectory, umbrellaDataDir } from './paths.ts';
+import { adBlockEnginePath, APP_VERSION, downloadsDirectory, extensionsDirectory, profileDirectory, umbrellaDataDir } from './paths.ts';
 import { checkForUpdates, type UpdateState } from './releases.ts';
 import { MAX_START_PAGE_SHORTCUTS, validateStartPageShortcutUrl, type StartPageShortcut } from './start-page-shortcuts.ts';
 import {
@@ -75,6 +75,7 @@ export type ServiceOptions = {
   incognito?: boolean;
 };
 
+const LEGACY_COMPANION_ORIGIN = 'chrome-extension://ofgfjpdnapmjnabiecnnhiplgfljcljp';
 const MAX_HISTORY = 5000;
 const MAX_IMPORTED_HISTORY = 3000;
 const HISTORY_MIRROR_PAGE_SIZE = 500;
@@ -132,6 +133,7 @@ export class UmbrellaService {
       urls: options.urls ?? this.initialUrls,
       newTabUrl: this.uiOrigin ? `${this.uiOrigin}/ui/newtab.html` : undefined,
       ownOrigin: this.uiOrigin || undefined,
+      legacyOrigins: [LEGACY_COMPANION_ORIGIN],
       adBlock: {
         enabled: db.settings.adBlockEnabled,
         shouldBlock: (input) => this.shouldBlockRequest(input)
@@ -852,7 +854,10 @@ export class UmbrellaService {
     if (this.suspensionTimer) clearInterval(this.suspensionTimer);
     const db = getDatabase();
     const tabs = this.controller?.listTabs() ?? [];
-    const restorable = tabs.filter((tab) => !tab.incognito && /^https?:/i.test(tab.url)).map((tab) => ({ url: tab.url, title: tab.title }));
+    const restorable = tabs
+      .filter((tab) => !tab.incognito && /^https?:/i.test(tab.url))
+      .filter((tab) => !(this.uiOrigin && tab.url.startsWith(this.uiOrigin)))
+      .map((tab) => ({ url: tab.url, title: tab.title }));
     if (restorable.length) db.lastSession = restorable;
     this.commitAdBlockTotals();
     saveDatabase();
